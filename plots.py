@@ -368,7 +368,9 @@ def plot_traffic_metrics(df: pd.DataFrame):
         "k",
         "num_tiers",
         "min_bandwidth",
-        "max_bandwidth"
+        "max_bandwidth",
+        "peer_incoming_bandwidth",
+        "peer_outgoing_bandwidth"
     ]
 
     grouped = df.groupby(config_cols)

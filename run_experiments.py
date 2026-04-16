@@ -158,15 +158,24 @@ if __name__ == "__main__":
         "Balanced": "balanced.csv",
         "SIM_Aware_Peer": "SIM-peer.csv",
         "SIM_Aware_System": "SIM-system.csv",
-        "SIM_Aware_System_Load_Balanced": "Global-Schedule.csv",
+        #"SIM_Aware_System_Load_Balanced": "Global-Schedule.csv",
+        "SIM_Global_MinMax_Load": "MinMax-Load.csv",
+        "SIM_Global_MinMax_Parallel": "MinMax-Parallel.csv",
+        "Min_Max_Download_No_Interference": "MinMax-Download.csv",
+        "SIM_Load_Balance_Threshold": "Semi-SIM-Load.csv"
     }
 
     mechanism_label_map = {
         "Balanced": "Balanced",
         "SIM_Aware_Peer": "SIM-Peer",
         "SIM_Aware_System": "SIM-System",
-        "SIM_Aware_System_Load_Balanced": "Semi-SIM-Load",
+        # "SIM_Aware_System_Load_Balanced": "Semi-SIM-Heter",
+        "SIM_Global_MinMax_Load": "MinMax-Load",
+        "SIM_Global_MinMax_Parallel": "MinMax-Parallel",
+        "Min_Max_Download_No_Interference": "MinMax-Download",
+        "SIM_Load_Balance_Threshold": "Semi-SIM-Load"
     }
+
 
     for exp in experiments:
         name = exp["name"]

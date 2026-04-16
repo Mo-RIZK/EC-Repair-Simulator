@@ -38,3 +38,11 @@ class RepairResult:
     min_contributor: str
     total_max_helper_traffic: float
     total_min_helper_traffic: float
+
+@dataclass
+class SimilarityShardSim:
+        shard: object
+        preferred_peer: str
+        matches: Set[str]
+        similarity_local: int
+        total_cids: int

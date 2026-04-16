@@ -23,18 +23,18 @@ yaml.add_representer(FlowList, flow_list_representer)
 
 
 params = {
-    "seed": [10, 20, 30, 40, 50],
-    "num_peers": [50, 100, 500],
+    "seed": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
+    "num_peers": [50],
     "num_shards": [5000],
     "chunks_per_shard": [100],
-    "target_dup": [0.5],
+    "target_dup": [0.3, 0.5, 0.8],
     "tier_rep_range": [[1, 10]],
     "num_tiers": [5],
     "nk": [(10, 4)],
-    "min_bandwidth": [500],
-    "max_bandwidth": [500],
-    "peer_incoming_bandwidth": [100],
-    "peer_outgoing_bandwidth": [100],
+    "min_bandwidth": [7],
+    "max_bandwidth": [8000],
+    "peer_incoming_bandwidth": [10000000000000000],
+    "peer_outgoing_bandwidth": [10000000000000000],
     "min_chunks_per_shard": [10],
 }
 

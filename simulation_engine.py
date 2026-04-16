@@ -8,6 +8,10 @@ from repair_strategies import (
     SimAwareSystemStrategy,
     SimAwareSystemLoadBalancedStrategy,
     RepairStrategy,
+    SimilarityInterferenceBalancedStrategy,
+    GlobalSimilarityMinMaxLoadStrategy,
+    GlobalMinMaxParallelSimilarityStrategy,
+    GlobalExactBoardMinMaxStrategy,
 )
 
 
@@ -18,6 +22,10 @@ class SimulationEngine:
             "SIM_Aware_Peer": SimAwarePeerStrategy(),
             "SIM_Aware_System": SimAwareSystemStrategy(),
             "SIM_Aware_System_Load_Balanced": SimAwareSystemLoadBalancedStrategy(),
+            "SIM_Global_MinMax_Load": GlobalSimilarityMinMaxLoadStrategy(),
+            "SIM_Global_MinMax_Parallel": GlobalMinMaxParallelSimilarityStrategy(),
+            "Min_Max_Download_No_Interference": GlobalExactBoardMinMaxStrategy(),
+            "SIM_Load_Balance_Threshold": SimilarityInterferenceBalancedStrategy(),
         }
 
     def run_single_failure(

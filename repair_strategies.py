@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from typing import List
 
-from models import RepairResult, SystemState
+from models import RepairResult, SystemState, SimilarityShardSim
 from repair_utils import (
     CHUNK_MB,
     ShardRepairJob,
@@ -702,6 +702,930 @@ class SimAwareSystemLoadBalancedStrategy(RepairStrategy):
 
         completion_times, _ = simulate_parallel_shard_jobs(
             jobs=committed_jobs,
+            bandwidth_matrix=state.bandwidth_matrix,
+            incoming_bandwidths=state.incoming_bandwidths,
+            outgoing_bandwidths=state.outgoing_bandwidths,
+        )
+
+        total_repair_time = max(completion_times.values()) if completion_times else 0.0
+
+        return _build_result(
+            failed_peer=failed_peer,
+            target_traffic=target_traffic,
+            total_traffic_in=total_traffic_in,
+            total_traffic_out=total_traffic_out,
+            total_storage_saved=total_storage_saved,
+            total_repair_time=total_repair_time,
+            contribution_count=contribution_count,
+            contributor_traffic=contributor_traffic,
+        )
+
+
+
+    def _best_similarity_peer_for_shard(state: SystemState, failed_peer: str, shard):
+        best_peer = None
+        best_matches = set()
+
+        for p in sorted(state.peers.keys()):
+            if p == failed_peer:
+                continue
+            peer_elements = state.peer_elements.get(p, set())
+            matches = shard.elements & peer_elements
+
+            if (
+                    best_peer is None
+                    or len(matches) > len(best_matches)
+                    or (len(matches) == len(best_matches) and p < best_peer)
+            ):
+                best_peer = p
+                best_matches = matches
+
+        return best_peer, best_matches
+
+
+
+
+
+def _best_similarity_peer_for_shard(state: SystemState, failed_peer: str, shard):
+    best_peer = None
+    best_matches = set()
+
+    for p in sorted(state.peers.keys()):
+        if p == failed_peer:
+            continue
+        peer_elements = state.peer_elements.get(p, set())
+        matches = shard.elements & peer_elements
+
+        if (
+            best_peer is None
+            or len(matches) > len(best_matches)
+            or (len(matches) == len(best_matches) and p < best_peer)
+        ):
+            best_peer = p
+            best_matches = matches
+
+    return best_peer, best_matches
+
+
+class SimilarityInterferenceBalancedStrategy(RepairStrategy):
+    def run(self, state: SystemState, failed_peer: str, n: int, k: int) -> RepairResult:
+        print("In Similarity Interference Balanced !!!")
+
+        stripe_to_peers = build_stripe_to_peers(state.peers)
+        peer_list = sorted(state.peers.keys())
+
+        target_traffic = defaultdict(float)
+        total_storage_saved = 0.0
+        total_traffic_in = 0.0
+        total_traffic_out = 0.0
+
+        contribution_count = defaultdict(int)
+        contributor_traffic = defaultdict(float)
+
+        shard_jobs: List[ShardRepairJob] = []
+
+        failed_shards = sorted(
+            [s for s in state.peers[failed_peer] if s.elements and s.stripe is not None],
+            key=lambda s: s.index,
+        )
+        if not failed_shards:
+            return _build_result(
+                failed_peer=failed_peer,
+                target_traffic=defaultdict(float),
+                total_traffic_in=0.0,
+                total_traffic_out=0.0,
+                total_storage_saved=0.0,
+                total_repair_time=0.0,
+                contribution_count=defaultdict(int),
+                contributor_traffic=defaultdict(float),
+            )
+
+        # STEP 1: build shard similarity metadata
+        shards_sim: List[SimilarityShardSim] = []
+        shard_key_to_sim = {}
+
+        for shard in failed_shards:
+            total_cids = get_shard_chunk_count(shard)
+            if total_cids == 0:
+                continue
+
+            preferred_peer, matches = _best_similarity_peer_for_shard(
+                state=state,
+                failed_peer=failed_peer,
+                shard=shard,
+            )
+            if preferred_peer is None:
+                continue
+
+            sim = SimilarityShardSim(
+                shard=shard,
+                preferred_peer=preferred_peer,
+                matches=set(matches),
+                similarity_local=len(matches),
+                total_cids=total_cids,
+            )
+            shards_sim.append(sim)
+            shard_key_to_sim[shard.index] = sim
+
+        # STEP 2: sort by match percentage descending
+        shards_sim.sort(
+            key=lambda s: (
+                -(s.similarity_local / s.total_cids if s.total_cids else 0.0),
+                -s.similarity_local,
+                s.shard.index,
+            )
+        )
+
+        # STEP 3: initial placement (at most one shard initially per preferred peer)
+        peer_load = {p: 0 for p in peer_list if p != failed_peer}
+        to_assign = defaultdict(list)
+        assigned = set()
+
+        for sim in shards_sim:
+            if peer_load[sim.preferred_peer] == 0:
+                to_assign[sim.preferred_peer].append(sim)
+                assigned.add(sim.shard.index)
+                peer_load[sim.preferred_peer] += sim.total_cids - sim.similarity_local
+
+        # STEP 4: assign remaining shards using score = missing + load + interference
+        unassigned = [sim for sim in shards_sim if sim.shard.index not in assigned]
+
+        for sim in unassigned:
+            best_peer = None
+            best_score = float("inf")
+
+            for p in peer_load.keys():
+                if p == sim.preferred_peer:
+                    simm = sim.similarity_local
+                    missing = sim.total_cids - simm
+                else:
+                    simm = 0
+                    missing = sim.total_cids
+
+                load = peer_load[p]
+
+                interference = 0
+                for assigned_sim in to_assign[p]:
+                    interference += min(
+                        sim.total_cids - sim.similarity_local,
+                        assigned_sim.total_cids - assigned_sim.similarity_local,
+                    )
+
+                score = missing + load + interference
+
+                if p == sim.preferred_peer:
+                    k_assigned = len(to_assign[p])
+                    sim_ratio = simm / sim.total_cids if sim.total_cids else 0.0
+                    threshold = k_assigned / (k_assigned + 1) if (k_assigned + 1) > 0 else 0.0
+                    if sim_ratio > threshold:
+                        score -= sim.total_cids / 2
+
+                if (
+                    best_peer is None
+                    or score < best_score
+                    or (score == best_score and p < best_peer)
+                ):
+                    best_peer = p
+                    best_score = score
+
+            if best_peer is None:
+                continue
+
+            to_assign[best_peer].append(sim)
+            assigned.add(sim.shard.index)
+
+            if best_peer == sim.preferred_peer:
+                peer_load[best_peer] += sim.total_cids - sim.similarity_local
+            else:
+                peer_load[best_peer] += sim.total_cids
+
+        # STEP 5: convert assignments into actual repair jobs
+        for repair_peer, assigned_sims in to_assign.items():
+            for sim in assigned_sims:
+                shard = sim.shard
+                shard_size = sim.total_cids
+                repair_peer_elements = state.peer_elements.get(repair_peer, set())
+
+                local_chunk_count = 0
+                direct_chunk_count = 0
+                other_element_sources = []
+
+                for el in shard.elements:
+                    if el in repair_peer_elements:
+                        local_chunk_count += 1
+                    else:
+                        candidate_sources = [
+                            p for p in state.element_to_peers.get(el, set())
+                            if p != failed_peer and p != repair_peer
+                        ]
+                        if candidate_sources:
+                            source_peer = max(
+                                candidate_sources,
+                                key=lambda p: state.bandwidth_matrix.get((p, repair_peer), 0.0)
+                            )
+                            direct_chunk_count += 1
+                            other_element_sources.append(source_peer)
+
+                missing_chunk_count = max(
+                    0,
+                    shard_size - local_chunk_count - direct_chunk_count
+                )
+
+                eligible_helpers = stripe_to_peers.get(shard.stripe, set()) - {failed_peer}
+                if len(eligible_helpers) < n:
+                    continue
+
+                selected_helpers = _select_best_helpers(
+                    eligible_helpers=eligible_helpers,
+                    repair_peer=repair_peer,
+                    n=n,
+                    state=state,
+                )
+
+                helper_count = len(selected_helpers)
+
+                traffic_in = (
+                    missing_chunk_count * helper_count * CHUNK_MB
+                    + direct_chunk_count * CHUNK_MB
+                )
+
+                output_target_peer = None
+                traffic_out = 0.0
+                if repair_peer in stripe_to_peers.get(shard.stripe, set()):
+                    outside_peers = set(peer_list) - stripe_to_peers[shard.stripe]
+                    if outside_peers:
+                        output_target_peer = max(
+                            outside_peers,
+                            key=lambda p: state.bandwidth_matrix.get((repair_peer, p), 0.0)
+                        )
+                        traffic_out = shard_size * CHUNK_MB
+
+                target_traffic[repair_peer] += traffic_in + traffic_out
+                total_traffic_in += traffic_in
+                total_traffic_out += traffic_out
+
+                if traffic_out == 0.0:
+                    total_storage_saved += (local_chunk_count + direct_chunk_count) * CHUNK_MB
+
+                for helper in selected_helpers:
+                    contribution_count[helper] += 1
+                    contributor_traffic[helper] += missing_chunk_count * CHUNK_MB
+
+                for src_peer in other_element_sources:
+                    contributor_traffic[src_peer] += CHUNK_MB
+
+                plans = build_chunk_repair_plans(
+                    repair_peer=repair_peer,
+                    selected_helpers=[h for h in selected_helpers if h != repair_peer],
+                    other_element_sources=other_element_sources,
+                    local_chunk_count=local_chunk_count,
+                    missing_chunk_count=missing_chunk_count,
+                    output_target_peer=output_target_peer,
+                )
+
+                shard_jobs.append(
+                    ShardRepairJob(
+                        job_id=f"{failed_peer}:{shard.index}",
+                        plans=plans,
+                        metadata={"repair_peer": repair_peer},
+                    )
+                )
+
+        completion_times, _ = simulate_parallel_shard_jobs(
+            jobs=shard_jobs,
+            bandwidth_matrix=state.bandwidth_matrix,
+            incoming_bandwidths=state.incoming_bandwidths,
+            outgoing_bandwidths=state.outgoing_bandwidths,
+        )
+
+        total_repair_time = max(completion_times.values()) if completion_times else 0.0
+
+        return _build_result(
+            failed_peer=failed_peer,
+            target_traffic=target_traffic,
+            total_traffic_in=total_traffic_in,
+            total_traffic_out=total_traffic_out,
+            total_storage_saved=total_storage_saved,
+            total_repair_time=total_repair_time,
+            contribution_count=contribution_count,
+            contributor_traffic=contributor_traffic,
+        )
+
+
+
+def _similarity_count_on_peer(state: SystemState, shard, peer: str) -> int:
+    peer_elements = state.peer_elements.get(peer, set())
+    return len(shard.elements & peer_elements)
+
+
+# This is for the load balance without taking into consideration the parallelism .. so it depends on the number of chunks only
+class GlobalSimilarityMinMaxLoadStrategy(RepairStrategy):
+    def run(self, state: SystemState, failed_peer: str, n: int, k: int) -> RepairResult:
+        print("In Global Similarity Min-Max Load !!!")
+
+        stripe_to_peers = build_stripe_to_peers(state.peers)
+        peer_list = sorted(state.peers.keys())
+
+        target_traffic = defaultdict(float)
+        total_storage_saved = 0.0
+        total_traffic_in = 0.0
+        total_traffic_out = 0.0
+
+        contribution_count = defaultdict(int)
+        contributor_traffic = defaultdict(float)
+
+        shard_jobs: List[ShardRepairJob] = []
+
+        failed_shards = sorted(
+            [s for s in state.peers[failed_peer] if s.elements and s.stripe is not None],
+            key=lambda s: s.index,
+        )
+        if not failed_shards:
+            return _build_result(
+                failed_peer=failed_peer,
+                target_traffic=defaultdict(float),
+                total_traffic_in=0.0,
+                total_traffic_out=0.0,
+                total_storage_saved=0.0,
+                total_repair_time=0.0,
+                contribution_count=defaultdict(int),
+                contributor_traffic=defaultdict(float),
+            )
+
+        candidate_peers = [p for p in peer_list if p != failed_peer]
+        if not candidate_peers:
+            return _build_result(
+                failed_peer=failed_peer,
+                target_traffic=defaultdict(float),
+                total_traffic_in=0.0,
+                total_traffic_out=0.0,
+                total_storage_saved=0.0,
+                total_repair_time=0.0,
+                contribution_count=defaultdict(int),
+                contributor_traffic=defaultdict(float),
+            )
+
+        # ------------------------------------------------------------
+        # PHASE 1: Global assignment using similarity-derived load only
+        # cost(shard, peer) = total_chunks - similar_chunks_on_peer
+        # objective: minimize max peer load, then spread, then local cost
+        # ------------------------------------------------------------
+        peer_load = {p: 0 for p in candidate_peers}
+        to_assign = defaultdict(list)
+        remaining_shards = failed_shards[:]
+
+        while remaining_shards:
+            best_choice = None
+            best_key = None
+
+            for shard in remaining_shards:
+                shard_size = get_shard_chunk_count(shard)
+                if shard_size == 0:
+                    continue
+
+                for p in candidate_peers:
+                    sim_count = _similarity_count_on_peer(state, shard, p)
+                    missing_cost = shard_size - sim_count
+
+                    hypothetical_load = dict(peer_load)
+                    hypothetical_load[p] += missing_cost
+
+                    max_load = max(hypothetical_load.values()) if hypothetical_load else 0
+                    min_load = min(hypothetical_load.values()) if hypothetical_load else 0
+                    spread = max_load - min_load
+
+                    # Min-Max objective:
+                    # 1) smallest resulting max load
+                    # 2) smallest spread
+                    # 3) smallest local missing cost
+                    # 4) highest similarity
+                    # 5) lexicographic tie-break
+                    key = (
+                        max_load,
+                        spread,
+                        missing_cost,
+                        -sim_count,
+                        p,
+                        shard.index,
+                    )
+
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_choice = (shard, p, shard_size, sim_count, missing_cost)
+
+            if best_choice is None:
+                break
+
+            chosen_shard, chosen_peer, shard_size, sim_count, missing_cost = best_choice
+            to_assign[chosen_peer].append(chosen_shard)
+            peer_load[chosen_peer] += missing_cost
+            remaining_shards.remove(chosen_shard)
+
+        # ------------------------------------------------------------
+        # PHASE 2: Convert fixed assignments into actual repair jobs
+        # ------------------------------------------------------------
+        for repair_peer, assigned_shards in to_assign.items():
+            for shard in assigned_shards:
+                shard_size = get_shard_chunk_count(shard)
+                if shard_size == 0:
+                    continue
+
+                repair_peer_elements = state.peer_elements.get(repair_peer, set())
+
+                local_chunk_count = 0
+                direct_chunk_count = 0
+                other_element_sources = []
+
+                for el in shard.elements:
+                    if el in repair_peer_elements:
+                        local_chunk_count += 1
+                    else:
+                        candidate_sources = [
+                            p for p in state.element_to_peers.get(el, set())
+                            if p != failed_peer and p != repair_peer
+                        ]
+                        if candidate_sources:
+                            source_peer = max(
+                                candidate_sources,
+                                key=lambda p: state.bandwidth_matrix.get((p, repair_peer), 0.0)
+                            )
+                            direct_chunk_count += 1
+                            other_element_sources.append(source_peer)
+
+                missing_chunk_count = max(
+                    0,
+                    shard_size - local_chunk_count - direct_chunk_count
+                )
+
+                eligible_helpers = stripe_to_peers.get(shard.stripe, set()) - {failed_peer}
+                if len(eligible_helpers) < n:
+                    continue
+
+                selected_helpers = _select_best_helpers(
+                    eligible_helpers=eligible_helpers,
+                    repair_peer=repair_peer,
+                    n=n,
+                    state=state,
+                )
+
+                helper_count = len(selected_helpers)
+
+                traffic_in = (
+                    missing_chunk_count * helper_count * CHUNK_MB
+                    + direct_chunk_count * CHUNK_MB
+                )
+
+                output_target_peer = None
+                traffic_out = 0.0
+                if repair_peer in stripe_to_peers.get(shard.stripe, set()):
+                    outside_peers = set(peer_list) - stripe_to_peers[shard.stripe]
+                    if outside_peers:
+                        output_target_peer = max(
+                            outside_peers,
+                            key=lambda p: state.bandwidth_matrix.get((repair_peer, p), 0.0)
+                        )
+                        traffic_out = shard_size * CHUNK_MB
+
+                target_traffic[repair_peer] += traffic_in + traffic_out
+                total_traffic_in += traffic_in
+                total_traffic_out += traffic_out
+
+                if traffic_out == 0.0:
+                    total_storage_saved += (local_chunk_count + direct_chunk_count) * CHUNK_MB
+
+                for helper in selected_helpers:
+                    contribution_count[helper] += 1
+                    contributor_traffic[helper] += missing_chunk_count * CHUNK_MB
+
+                for src_peer in other_element_sources:
+                    contributor_traffic[src_peer] += CHUNK_MB
+
+                plans = build_chunk_repair_plans(
+                    repair_peer=repair_peer,
+                    selected_helpers=[h for h in selected_helpers if h != repair_peer],
+                    other_element_sources=other_element_sources,
+                    local_chunk_count=local_chunk_count,
+                    missing_chunk_count=missing_chunk_count,
+                    output_target_peer=output_target_peer,
+                )
+
+                shard_jobs.append(
+                    ShardRepairJob(
+                        job_id=f"{failed_peer}:{shard.index}",
+                        plans=plans,
+                        metadata={"repair_peer": repair_peer},
+                    )
+                )
+
+        completion_times, _ = simulate_parallel_shard_jobs(
+            jobs=shard_jobs,
+            bandwidth_matrix=state.bandwidth_matrix,
+            incoming_bandwidths=state.incoming_bandwidths,
+            outgoing_bandwidths=state.outgoing_bandwidths,
+        )
+
+        total_repair_time = max(completion_times.values()) if completion_times else 0.0
+
+        return _build_result(
+            failed_peer=failed_peer,
+            target_traffic=target_traffic,
+            total_traffic_in=total_traffic_in,
+            total_traffic_out=total_traffic_out,
+            total_storage_saved=total_storage_saved,
+            total_repair_time=total_repair_time,
+            contribution_count=contribution_count,
+            contributor_traffic=contributor_traffic,
+        )
+
+
+# This does not take into consideration interference
+class GlobalMinMaxParallelSimilarityStrategy(RepairStrategy):
+    def run(self, state: SystemState, failed_peer: str, n: int, k: int) -> RepairResult:
+        print("In Global Min-Max Parallel Similarity Strategy !!!")
+
+        stripe_to_peers = build_stripe_to_peers(state.peers)
+        peer_list = sorted(state.peers.keys())
+
+        # Parallel-load model:
+        # load(peer) = max missing chunks among shards assigned to that peer
+        peer_max_load = {p: 0 for p in peer_list if p != failed_peer}
+
+        target_traffic = defaultdict(float)
+        total_storage_saved = 0.0
+        total_traffic_in = 0.0
+        total_traffic_out = 0.0
+
+        contribution_count = defaultdict(int)
+        contributor_traffic = defaultdict(float)
+
+        shard_jobs: List[ShardRepairJob] = []
+
+        remaining_shards = [
+            s for s in state.peers[failed_peer]
+            if s.elements and s.stripe is not None
+        ]
+
+        if not remaining_shards:
+            return _build_result(
+                failed_peer=failed_peer,
+                target_traffic=defaultdict(float),
+                total_traffic_in=0.0,
+                total_traffic_out=0.0,
+                total_storage_saved=0.0,
+                total_repair_time=0.0,
+                contribution_count=defaultdict(int),
+                contributor_traffic=defaultdict(float),
+            )
+
+        # Keep explicit assignments for later repair-job construction
+        assigned_pairs = []  # list of (shard, repair_peer, missing_chunk_count, overlap)
+
+        while remaining_shards:
+            best_choice = None
+            best_key = None
+
+            # GLOBAL choice:
+            # try every (remaining shard, candidate peer) pair
+            for shard in remaining_shards:
+                shard_size = get_shard_chunk_count(shard)
+                if shard_size == 0:
+                    continue
+
+                for p in peer_max_load:
+                    overlap = len(shard.elements & state.peer_elements.get(p, set()))
+                    missing = shard_size - overlap
+
+                    hypothetical_loads = dict(peer_max_load)
+                    hypothetical_loads[p] = max(hypothetical_loads[p], missing)
+
+                    global_max_load = max(hypothetical_loads.values()) if hypothetical_loads else 0
+                    global_min_load = min(hypothetical_loads.values()) if hypothetical_loads else 0
+                    spread = global_max_load - global_min_load
+
+                    # Lexicographic objective:
+                    # 1) minimize global max load
+                    # 2) minimize spread
+                    # 3) minimize local missing cost
+                    # 4) maximize overlap
+                    # 5) deterministic tie-breaks
+                    key = (
+                        global_max_load,
+                        spread,
+                        missing,
+                        -overlap,
+                        p,
+                        shard.index,
+                    )
+
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_choice = (shard, p, missing, overlap)
+
+            if best_choice is None:
+                break
+
+            chosen_shard, repair_peer, missing_chunk_count, overlap = best_choice
+
+            peer_max_load[repair_peer] = max(peer_max_load[repair_peer], missing_chunk_count)
+            assigned_pairs.append((chosen_shard, repair_peer, missing_chunk_count, overlap))
+            remaining_shards.remove(chosen_shard)
+
+        # ------------------------------------------------------------
+        # Build actual repair jobs using the chosen global assignment
+        # ------------------------------------------------------------
+        for shard, repair_peer, missing_chunk_count, overlap in assigned_pairs:
+            shard_size = get_shard_chunk_count(shard)
+            if shard_size == 0:
+                continue
+
+            eligible_helpers = stripe_to_peers.get(shard.stripe, set()) - {failed_peer}
+            if len(eligible_helpers) < n:
+                continue
+
+            selected_helpers = _select_best_helpers(
+                eligible_helpers=eligible_helpers,
+                repair_peer=repair_peer,
+                n=n,
+                state=state,
+            )
+
+            for h in selected_helpers:
+                contribution_count[h] += 1
+                contributor_traffic[h] += missing_chunk_count * CHUNK_MB
+
+            traffic_in = missing_chunk_count * len(selected_helpers) * CHUNK_MB
+
+            output_target_peer = None
+            traffic_out = 0.0
+            if repair_peer in stripe_to_peers[shard.stripe]:
+                outside_peers = set(peer_list) - stripe_to_peers[shard.stripe]
+                if outside_peers:
+                    output_target_peer = max(
+                        outside_peers,
+                        key=lambda x: state.bandwidth_matrix.get((repair_peer, x), 0.0)
+                    )
+                    traffic_out = shard_size * CHUNK_MB
+
+            target_traffic[repair_peer] += traffic_in + traffic_out
+            total_traffic_in += traffic_in
+            total_traffic_out += traffic_out
+
+            if traffic_out == 0.0:
+                total_storage_saved += overlap * CHUNK_MB
+
+            plans = build_chunk_repair_plans(
+                repair_peer=repair_peer,
+                selected_helpers=[h for h in selected_helpers if h != repair_peer],
+                other_element_sources=[],
+                local_chunk_count=overlap,
+                missing_chunk_count=missing_chunk_count,
+                output_target_peer=output_target_peer,
+            )
+
+            shard_jobs.append(
+                ShardRepairJob(
+                    job_id=f"{failed_peer}:{shard.index}",
+                    plans=plans,
+                    metadata={"repair_peer": repair_peer},
+                )
+            )
+
+        completion_times, _ = simulate_parallel_shard_jobs(
+            jobs=shard_jobs,
+            bandwidth_matrix=state.bandwidth_matrix,
+            incoming_bandwidths=state.incoming_bandwidths,
+            outgoing_bandwidths=state.outgoing_bandwidths,
+        )
+
+        total_repair_time = max(completion_times.values()) if completion_times else 0.0
+
+        return _build_result(
+            failed_peer=failed_peer,
+            target_traffic=target_traffic,
+            total_traffic_in=total_traffic_in,
+            total_traffic_out=total_traffic_out,
+            total_storage_saved=total_storage_saved,
+            total_repair_time=total_repair_time,
+            contribution_count=contribution_count,
+            contributor_traffic=contributor_traffic,
+        )
+
+def _estimate_board_time_for_shard_on_peer(
+    state: SystemState,
+    shard,
+    repair_peer: str,
+    failed_peer: str,
+    n: int,
+    stripe_to_peers,
+):
+    shard_size = get_shard_chunk_count(shard)
+    if shard_size == 0 or shard.stripe is None:
+        return None
+
+    overlap = len(shard.elements & state.peer_elements.get(repair_peer, set()))
+    missing_chunk_count = max(0, shard_size - overlap)
+
+    eligible_helpers = stripe_to_peers.get(shard.stripe, set()) - {failed_peer}
+    if len(eligible_helpers) < n:
+        return None
+
+    selected_helpers = _select_best_helpers(
+        eligible_helpers=eligible_helpers,
+        repair_peer=repair_peer,
+        n=n,
+        state=state,
+    )
+    if len(selected_helpers) < n:
+        return None
+
+    helper_scores = [
+        _helper_effective_score(h, repair_peer, state)
+        for h in selected_helpers
+        if h != repair_peer
+    ]
+    if not helper_scores:
+        return None
+
+    slowest_helper_bw = min(helper_scores)
+    if slowest_helper_bw <= 0:
+        return None
+
+    estimated_time = (missing_chunk_count * CHUNK_MB) / slowest_helper_bw
+
+    return {
+        "repair_peer": repair_peer,
+        "overlap": overlap,
+        "missing_chunk_count": missing_chunk_count,
+        "selected_helpers": selected_helpers,
+        "slowest_helper_bw": slowest_helper_bw,
+        "estimated_time": estimated_time,
+    }
+
+
+class GlobalExactBoardMinMaxStrategy(RepairStrategy):
+    def run(self, state: SystemState, failed_peer: str, n: int, k: int) -> RepairResult:
+        print("In Global Exact Board Min-Max Strategy !!!")
+
+        stripe_to_peers = build_stripe_to_peers(state.peers)
+        peer_list = sorted(state.peers.keys())
+        candidate_peers = [p for p in peer_list if p != failed_peer]
+
+        target_traffic = defaultdict(float)
+        total_storage_saved = 0.0
+        total_traffic_in = 0.0
+        total_traffic_out = 0.0
+
+        contribution_count = defaultdict(int)
+        contributor_traffic = defaultdict(float)
+
+        shard_jobs: List[ShardRepairJob] = []
+
+        failed_shards = [
+            s for s in state.peers[failed_peer]
+            if s.elements and s.stripe is not None
+        ]
+        if not failed_shards or not candidate_peers:
+            return _build_result(
+                failed_peer=failed_peer,
+                target_traffic=defaultdict(float),
+                total_traffic_in=0.0,
+                total_traffic_out=0.0,
+                total_storage_saved=0.0,
+                total_repair_time=0.0,
+                contribution_count=defaultdict(int),
+                contributor_traffic=defaultdict(float),
+            )
+
+        # ------------------------------------------------------------
+        # PHASE 1: compute full cost matrix T(shard, peer)
+        # ------------------------------------------------------------
+        estimates = {}  # estimates[shard.index][peer] = estimate dict
+        best_local_time = {}
+
+        for shard in failed_shards:
+            estimates[shard.index] = {}
+            shard_best_time = float("inf")
+
+            for p in candidate_peers:
+                est = _estimate_board_time_for_shard_on_peer(
+                    state=state,
+                    shard=shard,
+                    repair_peer=p,
+                    failed_peer=failed_peer,
+                    n=n,
+                    stripe_to_peers=stripe_to_peers,
+                )
+                if est is None:
+                    continue
+
+                estimates[shard.index][p] = est
+                shard_best_time = min(shard_best_time, est["estimated_time"])
+
+            if not estimates[shard.index]:
+                # no feasible peer for this shard
+                continue
+
+            best_local_time[shard.index] = shard_best_time
+
+        feasible_shards = [s for s in failed_shards if s.index in best_local_time]
+        if not feasible_shards:
+            return _build_result(
+                failed_peer=failed_peer,
+                target_traffic=defaultdict(float),
+                total_traffic_in=0.0,
+                total_traffic_out=0.0,
+                total_storage_saved=0.0,
+                total_repair_time=0.0,
+                contribution_count=defaultdict(int),
+                contributor_traffic=defaultdict(float),
+            )
+
+        # ------------------------------------------------------------
+        # PHASE 2: exact global minimax threshold
+        # Since load(peer) = max assigned job time on that peer,
+        # optimum threshold is max over shards of their best achievable time.
+        # ------------------------------------------------------------
+        optimal_threshold = max(best_local_time[s.index] for s in feasible_shards)
+
+        assigned_pairs = []
+
+        for shard in feasible_shards:
+            candidates = []
+            for p, est in estimates[shard.index].items():
+                if est["estimated_time"] <= optimal_threshold + 1e-12:
+                    candidates.append((est["estimated_time"], est["missing_chunk_count"], -est["overlap"], p, est))
+
+            if not candidates:
+                continue
+
+            candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+            chosen_est = candidates[0][4]
+            assigned_pairs.append((shard, chosen_est))
+
+        # ------------------------------------------------------------
+        # PHASE 3: build actual repair jobs
+        # ------------------------------------------------------------
+        for shard, estimate in assigned_pairs:
+            repair_peer = estimate["repair_peer"]
+            overlap = estimate["overlap"]
+            missing_chunk_count = estimate["missing_chunk_count"]
+            selected_helpers = estimate["selected_helpers"]
+
+            shard_size = get_shard_chunk_count(shard)
+            if shard_size == 0:
+                continue
+
+            local_chunk_count = overlap
+            other_element_sources = []
+
+            traffic_in = missing_chunk_count * len(selected_helpers) * CHUNK_MB
+
+            output_target_peer = None
+            traffic_out = 0.0
+            if repair_peer in stripe_to_peers.get(shard.stripe, set()):
+                outside_peers = set(peer_list) - stripe_to_peers[shard.stripe]
+                if outside_peers:
+                    output_target_peer = max(
+                        outside_peers,
+                        key=lambda p: state.bandwidth_matrix.get((repair_peer, p), 0.0)
+                    )
+                    traffic_out = shard_size * CHUNK_MB
+
+            target_traffic[repair_peer] += traffic_in + traffic_out
+            total_traffic_in += traffic_in
+            total_traffic_out += traffic_out
+
+            if traffic_out == 0.0:
+                total_storage_saved += local_chunk_count * CHUNK_MB
+
+            for h in selected_helpers:
+                contribution_count[h] += 1
+                contributor_traffic[h] += missing_chunk_count * CHUNK_MB
+
+            plans = build_chunk_repair_plans(
+                repair_peer=repair_peer,
+                selected_helpers=[h for h in selected_helpers if h != repair_peer],
+                other_element_sources=other_element_sources,
+                local_chunk_count=local_chunk_count,
+                missing_chunk_count=missing_chunk_count,
+                output_target_peer=output_target_peer,
+            )
+
+            shard_jobs.append(
+                ShardRepairJob(
+                    job_id=f"{failed_peer}:{shard.index}",
+                    plans=plans,
+                    metadata={
+                        "repair_peer": repair_peer,
+                        "estimated_board_time": estimate["estimated_time"],
+                        "slowest_helper_bw": estimate["slowest_helper_bw"],
+                        "optimal_threshold": optimal_threshold,
+                    },
+                )
+            )
+
+        completion_times, _ = simulate_parallel_shard_jobs(
+            jobs=shard_jobs,
             bandwidth_matrix=state.bandwidth_matrix,
             incoming_bandwidths=state.incoming_bandwidths,
             outgoing_bandwidths=state.outgoing_bandwidths,
