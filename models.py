@@ -39,10 +39,19 @@ class RepairResult:
     total_max_helper_traffic: float
     total_min_helper_traffic: float
 
+    storage_before_repair: float = 0.0
+    storage_after_repair: float = 0.0
+    storage_saved_after_repair: float = 0.0
+    peer_storage_before: str = ""
+    peer_storage_after: str = ""
+    shard_download_times: str = ""
+    shard_send_times: str = ""
+
+
 @dataclass
 class SimilarityShardSim:
-        shard: object
-        preferred_peer: str
-        matches: Set[str]
-        similarity_local: int
-        total_cids: int
+    shard: object
+    preferred_peer: str
+    matches: Set[str]
+    similarity_local: int
+    total_cids: int

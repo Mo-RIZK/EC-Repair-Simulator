@@ -23,18 +23,31 @@ yaml.add_representer(FlowList, flow_list_representer)
 
 
 params = {
-    "seed": [10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
-    "num_peers": [50],
+    "seed": [10],
+
+    "num_peers": [26],
     "num_shards": [5000],
-    "chunks_per_shard": [100],
-    "target_dup": [0.5],
-    "tier_rep_range": [[1, 10]],
-    "num_tiers": [5],
+    "chunks_per_shard": [400],
+
+    "file_count": [100],
+    "size_variation": [0.9],
+    "total_mb": [50000],
+    "chunk_kb": [256],
+
+    "target_dup": [0.7],
+    "tier_rep_range": [[1, 2]],
+    "num_tiers": [2],
     "nk": [(10, 4)],
-    "min_bandwidth": [10000000000],
-    "max_bandwidth": [10000000000],
-    "peer_incoming_bandwidth": [100, 500, 1000],
-    "peer_outgoing_bandwidth": [1000],
+
+    "min_bandwidth": [500000],
+    "max_bandwidth": [500000],
+
+    "min_peer_incoming_bandwidth": [2],
+    "max_peer_incoming_bandwidth": [1700],
+
+    "min_peer_outgoing_bandwidth": [1000000],
+    "max_peer_outgoing_bandwidth": [1000000],
+
     "min_chunks_per_shard": [10],
 }
 
@@ -47,22 +60,6 @@ def generate_replication_tiers_zipf(
     zipf_exponent=2.0,
     skew_replication=True,
 ):
-    """
-    Generate replication tiers using a stochastic Zipf-law process.
-
-    Method
-    ------
-    1. Sample Zipf-distributed ranks.
-    2. Count how many times each tier rank appears.
-    3. Convert counts into tier probabilities.
-    4. Allocate exactly total_dup_slots across tiers.
-    5. Assign replication factors, higher for heavier tiers.
-
-    This means:
-    - seed matters
-    - different seeds can produce different replication_tiers
-    - tiers still follow a Zipf-like heavy-tail law
-    """
     if total_dup_slots <= 0:
         return []
 
@@ -73,58 +70,41 @@ def generate_replication_tiers_zipf(
         raise ValueError("zipf_exponent must be > 1.0 for np.random.zipf")
 
     min_rep, max_rep = tier_rep_range
+
     if min_rep <= 0 or max_rep <= 0:
         raise ValueError("replication factors must be > 0")
+
     if min_rep > max_rep:
         raise ValueError("tier_rep_range must satisfy min_rep <= max_rep")
 
     np.random.seed(seed)
     random.seed(seed)
 
-    # -----------------------------
-    # Step 1: Sample from Zipf law
-    # -----------------------------
-    # We sample many observations, then collapse them into num_tiers bins.
-    # More samples => more stable probabilities.
     sample_size = max(1000, num_tiers * 200)
     zipf_samples = np.random.zipf(a=zipf_exponent, size=sample_size)
 
-    # -----------------------------
-    # Step 2: Map ranks into tier bins
-    # -----------------------------
-    # Any sampled rank larger than num_tiers is clipped into the last tier.
-    # Tier 1 = highest-frequency tier, tier num_tiers = lowest-frequency tier.
     clipped = np.clip(zipf_samples, 1, num_tiers)
 
     counts = np.zeros(num_tiers, dtype=int)
     for x in clipped:
         counts[x - 1] += 1
 
-    # If somehow all mass vanished (should not happen), fallback
     if counts.sum() == 0:
         counts[:] = 1
 
     weights = counts / counts.sum()
 
-    # -----------------------------
-    # Step 3: Allocate exact integer duplicate slots
-    # -----------------------------
     raw_slots = weights * total_dup_slots
     tier_slots = np.floor(raw_slots).astype(int)
     remainder = total_dup_slots - int(tier_slots.sum())
 
     fractional_parts = raw_slots - tier_slots
-    order = np.argsort(-fractional_parts)  # descending fractional part
+    order = np.argsort(-fractional_parts)
 
     for j in range(remainder):
         tier_slots[order[j % num_tiers]] += 1
 
-    # -----------------------------
-    # Step 4: Assign replication factors
-    # -----------------------------
     if skew_replication:
-        # Sort tiers by allocated mass descending, then assign larger replication
-        # factors to heavier tiers.
         tier_order_by_mass = np.argsort(-tier_slots)
 
         if num_tiers == 1:
@@ -134,42 +114,44 @@ def generate_replication_tiers_zipf(
             rep_values_sorted = np.rint(rep_values_sorted).astype(int).tolist()
 
         rep_list = [min_rep] * num_tiers
+
         for rank_idx, tier_idx in enumerate(tier_order_by_mass):
-            rep_list[tier_idx] = max(min_rep, min(rep_values_sorted[rank_idx], max_rep))
+            rep_list[tier_idx] = max(
+                min_rep,
+                min(rep_values_sorted[rank_idx], max_rep)
+            )
     else:
         rep_list = [random.randint(min_rep, max_rep) for _ in range(num_tiers)]
 
-    # -----------------------------
-    # Step 5: Build tiers
-    # -----------------------------
     replication_tiers = [
         [float(tier_slots[i]) / float(total_dup_slots), int(rep_list[i])]
         for i in range(num_tiers)
         if tier_slots[i] > 0
     ]
 
-    # Fix floating-point drift
     total_perc = sum(p[0] for p in replication_tiers)
+
     if replication_tiers and abs(total_perc - 1.0) > 1e-12:
-        replication_tiers[-1][0] += (1.0 - total_perc)
+        replication_tiers[-1][0] += 1.0 - total_perc
 
     return replication_tiers
 
 
 def aggregate_replication_tiers(replication_tiers):
-    """
-    Merge tiers having the same replication factor by summing their percentages.
-    """
     agg = defaultdict(float)
 
     for perc, rep in replication_tiers:
         agg[rep] += perc
 
-    aggregated = [[round(agg[rep], 6), rep] for rep in sorted(agg.keys(), reverse=True)]
+    aggregated = [
+        [round(agg[rep], 6), rep]
+        for rep in sorted(agg.keys(), reverse=True)
+    ]
 
     total = sum(p[0] for p in aggregated)
+
     if aggregated and abs(total - 1.0) > 1e-12:
-        aggregated[-1][0] += (1.0 - total)
+        aggregated[-1][0] += 1.0 - total
 
     return aggregated
 
@@ -177,13 +159,16 @@ def aggregate_replication_tiers(replication_tiers):
 def validate_experiment(exp):
     num_peers = exp["num_peers"]
     replication_tiers = exp["replication_tiers"]
+
     total_slots = exp["num_shards"] * exp["chunks_per_shard"]
     allowed_dup_slots = int(total_slots * exp["target_dup"])
 
     max_copies = 1
+
     if exp["target_dup"] != 0.0:
         for perc, rep in replication_tiers:
             tier_slots = int(allowed_dup_slots * perc)
+
             if tier_slots <= 0:
                 continue
 
@@ -197,10 +182,31 @@ def validate_experiment(exp):
             )
 
     stripe_size = exp["n"] + exp["k"]
+
     if stripe_size > num_peers:
         raise ValueError(
             f"n+k ({stripe_size}) exceeds number of peers ({num_peers})"
         )
+
+    if exp["file_count"] <= 0:
+        raise ValueError("file_count must be > 0")
+
+    if exp["size_variation"] < 0:
+        raise ValueError("size_variation must be >= 0")
+
+    if exp["total_mb"] <= 0:
+        raise ValueError("total_mb must be > 0")
+
+    if exp["chunk_kb"] <= 0:
+        raise ValueError("chunk_kb must be > 0")
+
+    total_chunks = (exp["total_mb"] * 1024) // exp["chunk_kb"]
+
+    if total_chunks <= 0:
+        raise ValueError("total_mb/chunk_kb produces zero chunks")
+
+    if total_chunks < exp["file_count"]:
+        raise ValueError("total_chunks must be >= file_count")
 
     if exp["min_bandwidth"] <= 0 or exp["max_bandwidth"] <= 0:
         raise ValueError("bandwidth values must be > 0")
@@ -208,11 +214,21 @@ def validate_experiment(exp):
     if exp["min_bandwidth"] > exp["max_bandwidth"]:
         raise ValueError("min_bandwidth cannot exceed max_bandwidth")
 
-    if exp["peer_incoming_bandwidth"] <= 0:
-        raise ValueError("peer_incoming_bandwidth must be > 0")
+    if exp["min_peer_incoming_bandwidth"] <= 0 or exp["max_peer_incoming_bandwidth"] <= 0:
+        raise ValueError("peer incoming bandwidth values must be > 0")
 
-    if exp["peer_outgoing_bandwidth"] <= 0:
-        raise ValueError("peer_outgoing_bandwidth must be > 0")
+    if exp["min_peer_incoming_bandwidth"] > exp["max_peer_incoming_bandwidth"]:
+        raise ValueError(
+            "min_peer_incoming_bandwidth cannot exceed max_peer_incoming_bandwidth"
+        )
+
+    if exp["min_peer_outgoing_bandwidth"] <= 0 or exp["max_peer_outgoing_bandwidth"] <= 0:
+        raise ValueError("peer outgoing bandwidth values must be > 0")
+
+    if exp["min_peer_outgoing_bandwidth"] > exp["max_peer_outgoing_bandwidth"]:
+        raise ValueError(
+            "min_peer_outgoing_bandwidth cannot exceed max_peer_outgoing_bandwidth"
+        )
 
     if exp["min_chunks_per_shard"] > exp["chunks_per_shard"]:
         raise ValueError("min_chunks_per_shard cannot exceed chunks_per_shard")
@@ -225,14 +241,20 @@ for idx, combo in enumerate(itertools.product(
     params["num_peers"],
     params["num_shards"],
     params["chunks_per_shard"],
+    params["file_count"],
+    params["size_variation"],
+    params["total_mb"],
+    params["chunk_kb"],
     params["target_dup"],
     params["tier_rep_range"],
     params["num_tiers"],
     params["nk"],
     params["min_bandwidth"],
     params["max_bandwidth"],
-    params["peer_incoming_bandwidth"],
-    params["peer_outgoing_bandwidth"],
+    params["min_peer_incoming_bandwidth"],
+    params["max_peer_incoming_bandwidth"],
+    params["min_peer_outgoing_bandwidth"],
+    params["max_peer_outgoing_bandwidth"],
     params["min_chunks_per_shard"],
 ), start=1):
 
@@ -241,14 +263,20 @@ for idx, combo in enumerate(itertools.product(
         num_peers,
         num_shards,
         chunks_per_shard,
+        file_count,
+        size_variation,
+        total_mb,
+        chunk_kb,
         target_dup,
         tier_rep_range,
         num_tiers,
         nk,
         min_bandwidth,
         max_bandwidth,
-        peer_incoming_bandwidth,
-        peer_outgoing_bandwidth,
+        min_peer_incoming_bandwidth,
+        max_peer_incoming_bandwidth,
+        min_peer_outgoing_bandwidth,
+        max_peer_outgoing_bandwidth,
         min_chunks_per_shard,
     ) = combo
 
@@ -257,17 +285,30 @@ for idx, combo in enumerate(itertools.product(
     exp = {
         "name": f"exp{idx}",
         "seed": seed,
+
         "num_peers": num_peers,
         "num_shards": num_shards,
         "chunks_per_shard": chunks_per_shard,
+
+        "file_count": file_count,
+        "size_variation": size_variation,
+        "total_mb": total_mb,
+        "chunk_kb": chunk_kb,
+
         "target_dup": target_dup,
         "num_tiers": num_tiers,
         "n": n,
         "k": k,
+
         "min_bandwidth": min_bandwidth,
         "max_bandwidth": max_bandwidth,
-        "peer_incoming_bandwidth": peer_incoming_bandwidth,
-        "peer_outgoing_bandwidth": peer_outgoing_bandwidth,
+
+        "min_peer_incoming_bandwidth": min_peer_incoming_bandwidth,
+        "max_peer_incoming_bandwidth": max_peer_incoming_bandwidth,
+
+        "min_peer_outgoing_bandwidth": min_peer_outgoing_bandwidth,
+        "max_peer_outgoing_bandwidth": max_peer_outgoing_bandwidth,
+
         "min_chunks_per_shard": min_chunks_per_shard,
     }
 
@@ -280,7 +321,6 @@ for idx, combo in enumerate(itertools.product(
             tier_rep_range=tier_rep_range,
             seed=seed,
             num_tiers=num_tiers,
-            zipf_exponent=2.0,
             skew_replication=True,
         )
 
@@ -297,6 +337,7 @@ for idx, combo in enumerate(itertools.product(
 
     experiments.append(exp)
 
+
 with open("experiments.yaml", "w") as f:
     yaml.dump(
         {"experiments": experiments},
@@ -304,5 +345,6 @@ with open("experiments.yaml", "w") as f:
         sort_keys=False,
         default_flow_style=False,
     )
+
 
 print(f"Generated {len(experiments)} valid experiments")

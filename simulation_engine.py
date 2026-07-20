@@ -4,14 +4,19 @@ from typing import List
 from models import RepairResult, SystemState
 from repair_strategies import (
     BalancedStrategy,
-    SimAwarePeerStrategy,
     SimAwareSystemStrategy,
-    SimAwareSystemLoadBalancedStrategy,
     RepairStrategy,
-    SimilarityInterferenceBalancedStrategy,
-    GlobalSimilarityMinMaxLoadStrategy,
-    GlobalMinMaxParallelSimilarityStrategy,
-    GlobalExactBoardMinMaxStrategy,
+    SimWithoutLoadStrategy,
+    #SimilarityInterferenceBalancedStrategy,
+    #GlobalSimilarityMinMaxLoadStrategy,
+    #GlobalMinMaxParallelSimilarityStrategy,
+    #GlobalExactBoardMinMaxStrategy,
+    DynamicGlobalMaxMinMostFreeSpaceSendStrategy,
+    BalancedFixedFastestSendStrategy,
+    SimWithoutLoadFixedFastestSendStrategy,
+    SimAwareFixedFastestSendStrategy,
+    DynamicGlobalMaxMinFixedFastestSendStrategy,
+    DynamicGlobalMaxMinRepairStrategy,
 )
 
 
@@ -19,13 +24,18 @@ class SimulationEngine:
     def __init__(self):
         self.strategies = {
             "Balanced": BalancedStrategy(),
-            "SIM_Aware_Peer": SimAwarePeerStrategy(),
             "SIM_Aware_System": SimAwareSystemStrategy(),
-            "SIM_Aware_System_Load_Balanced": SimAwareSystemLoadBalancedStrategy(),
-            "SIM_Global_MinMax_Load": GlobalSimilarityMinMaxLoadStrategy(),
-            "SIM_Global_MinMax_Parallel": GlobalMinMaxParallelSimilarityStrategy(),
-            "Min_Max_Download_No_Interference": GlobalExactBoardMinMaxStrategy(),
-            "SIM_Load_Balance_Threshold": SimilarityInterferenceBalancedStrategy(),
+            "SIM_WithoutLoad": SimWithoutLoadStrategy(),
+            #"SIM_Global_MinMax_Load": GlobalSimilarityMinMaxLoadStrategy(),
+            #"SIM_Global_MinMax_Parallel": GlobalMinMaxParallelSimilarityStrategy(),
+            #"Min_Max_Download_No_Interference": GlobalExactBoardMinMaxStrategy(),
+            #"SIM_Load_Balance_Threshold": SimilarityInterferenceBalancedStrategy(),
+            "BAL_F": BalancedFixedFastestSendStrategy(),
+            "SIM_NL_F": SimWithoutLoadFixedFastestSendStrategy(),
+            "SIM_F": SimAwareFixedFastestSendStrategy(),
+            "MaxMin_F": DynamicGlobalMaxMinFixedFastestSendStrategy(),
+            "MaxMinMFS": DynamicGlobalMaxMinMostFreeSpaceSendStrategy(),
+            "MaxMinRepairStrategy": DynamicGlobalMaxMinRepairStrategy(),
         }
 
     def run_single_failure(
@@ -52,6 +62,7 @@ class SimulationEngine:
         results = []
         # consider only the first peer is killed and repair the shards assigned to it
         for failed_peer in sorted(state.peers.keys())[:1]:
+        #for failed_peer in sorted(state.peers.keys()):
             result = self.run_single_failure(
                 state=state,
                 failed_peer=failed_peer,
@@ -71,12 +82,19 @@ class SimulationEngine:
             "Overall repair traffic",
             "Overall traffic IN",
             "Overall traffic OUT",
-            "Overall storage saved",
+            "Avoided Repair Traffic",
+            "Storage Before Repair",
+            "Storage After Repair",
+            "Storage Saved After Repair",
             "Total Repair Time",
             "Max contributor: count",
             "Min contributor: count",
             "Total Max Helper Traffic",
-            "Total Min Helper Traffic"
+            "Total Min Helper Traffic",
+            "Download Time",
+            "Send Time",
+            "Peer Storage Before",
+            "Peer Storage After",
         ]]
 
         for r in results:
@@ -88,11 +106,18 @@ class SimulationEngine:
                 f"{r.overall_traffic_in:.4f}",
                 f"{r.overall_traffic_out:.4f}",
                 f"{r.overall_storage_saved:.4f}",
+                f"{r.storage_before_repair:.4f}",
+                f"{r.storage_after_repair:.4f}",
+                f"{r.storage_saved_after_repair:.4f}",
                 f"{r.total_repair_time:.4f}",
                 r.max_contributor,
                 r.min_contributor,
                 f"{r.total_max_helper_traffic:.4f}",
                 f"{r.total_min_helper_traffic:.4f}",
+                f"{r.shard_download_times}",
+                f"{r.shard_send_times}",
+                f"{r.peer_storage_before}",
+                f"{r.peer_storage_after}",
             ])
 
         with open(csv_path, "w", newline="") as f:

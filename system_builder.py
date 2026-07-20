@@ -1,6 +1,9 @@
+import os
 import random
 from typing import Dict, List, Set, Tuple
 from collections import defaultdict, Counter
+import pandas as pd
+from matplotlib import pyplot as plt
 
 from models import Shard, SystemState
 
@@ -15,8 +18,10 @@ class SystemBuilder:
         replication_tiers: list,
         min_bandwidth: float,
         max_bandwidth: float,
-        peer_incoming_bandwidth: float,
-        peer_outgoing_bandwidth: float,
+        min_peer_incoming_bandwidth: float,
+        max_peer_incoming_bandwidth: float,
+        min_peer_outgoing_bandwidth: float,
+        max_peer_outgoing_bandwidth: float,
         min_chunks_per_shard: int = 10,
         seed: int | None = None,
     ):
@@ -27,8 +32,10 @@ class SystemBuilder:
         self.replication_tiers = replication_tiers
         self.min_bandwidth = min_bandwidth
         self.max_bandwidth = max_bandwidth
-        self.peer_incoming_bandwidth = peer_incoming_bandwidth
-        self.peer_outgoing_bandwidth = peer_outgoing_bandwidth
+        self.min_peer_incoming_bandwidth = min_peer_incoming_bandwidth
+        self.max_peer_incoming_bandwidth = max_peer_incoming_bandwidth
+        self.min_peer_outgoing_bandwidth = min_peer_outgoing_bandwidth
+        self.max_peer_outgoing_bandwidth = max_peer_outgoing_bandwidth
         self.min_chunks_per_shard = min_chunks_per_shard
         self.seed = seed
 
@@ -146,12 +153,21 @@ class SystemBuilder:
                 f"min_chunks_per_shard ({self.min_chunks_per_shard})"
             )
 
-        if self.peer_incoming_bandwidth <= 0:
-            raise ValueError("peer_incoming_bandwidth must be > 0")
+        if self.min_peer_incoming_bandwidth <= 0 or self.max_peer_incoming_bandwidth <= 0:
+            raise ValueError("peer incoming bandwidth values must be > 0")
 
-        if self.peer_outgoing_bandwidth <= 0:
-            raise ValueError("peer_outgoing_bandwidth must be > 0")
+        if self.min_peer_incoming_bandwidth > self.max_peer_incoming_bandwidth:
+            raise ValueError(
+                "min_peer_incoming_bandwidth cannot exceed max_peer_incoming_bandwidth"
+            )
 
+        if self.min_peer_outgoing_bandwidth <= 0 or self.max_peer_outgoing_bandwidth <= 0:
+            raise ValueError("peer outgoing bandwidth values must be > 0")
+
+        if self.min_peer_outgoing_bandwidth > self.max_peer_outgoing_bandwidth:
+            raise ValueError(
+                "min_peer_outgoing_bandwidth cannot exceed max_peer_outgoing_bandwidth"
+            )
         if self.num_peers <= 0:
             raise ValueError("num_peers must be > 0")
 
@@ -302,14 +318,29 @@ class SystemBuilder:
         return bandwidth_matrix
 
     def _build_peer_bandwidth_maps(
-        self,
-        peers: Dict[str, List[Shard]],
+            self,
+            peers: Dict[str, List[Shard]],
     ) -> tuple[Dict[str, float], Dict[str, float]]:
-        peer_names = sorted(peers.keys())
-        incoming_bandwidths = {peer: self.peer_incoming_bandwidth for peer in peer_names}
-        outgoing_bandwidths = {peer: self.peer_outgoing_bandwidth for peer in peer_names}
-        return incoming_bandwidths, outgoing_bandwidths
 
+        peer_names = sorted(peers.keys())
+
+        incoming_bandwidths = {
+            peer: random.uniform(
+                self.min_peer_incoming_bandwidth,
+                self.max_peer_incoming_bandwidth
+            )
+            for peer in peer_names
+        }
+
+        outgoing_bandwidths = {
+            peer: random.uniform(
+                self.min_peer_outgoing_bandwidth,
+                self.max_peer_outgoing_bandwidth
+            )
+            for peer in peer_names
+        }
+
+        return incoming_bandwidths, outgoing_bandwidths
     def _build_arranged_universe(self, total_slots: int) -> tuple[List[str], List[str]]:
         num_unique = int(total_slots * (1 - self.target_dup))
         universe_1 = [f"u{i}" for i in range(num_unique)]
@@ -480,3 +511,84 @@ class SystemBuilder:
                 for el in shard.elements:
                     element_to_peers[el].add(peer)
         return element_to_peers
+
+
+def plot_max_shard_similarity_cdf(
+    state: SystemState,
+    output_dir: str = "results",
+    output_pdf: str = "cdf_max_similarity_per_shard.pdf",
+    output_csv: str = "max_similarity_per_shard.csv",
+):
+    os.makedirs(output_dir, exist_ok=True)
+
+    shards = []
+    for peer, shard_list in state.peers.items():
+        for shard in shard_list:
+            shards.append(shard)
+
+    results = []
+
+    for shard_a in shards:
+        A = shard_a.elements
+
+        max_similarity = 0.0
+        most_similar_shard = None
+        common_with_best = 0
+
+        for shard_b in shards:
+            if shard_a.index == shard_b.index:
+                continue
+
+            B = shard_b.elements
+
+            if len(A) == 0:
+                similarity = 0.0
+                common = 0
+            else:
+                common = len(A & B)
+                similarity = (common / len(A)) * 100
+
+            if similarity > max_similarity:
+                max_similarity = similarity
+                most_similar_shard = shard_b
+                common_with_best = common
+
+        results.append({
+            "shard": shard_a.index,
+            "peer": shard_a.peer,
+            "stripe": shard_a.stripe,
+            "num_chunks": len(A),
+            "most_similar_shard": most_similar_shard.index if most_similar_shard else None,
+            "most_similar_peer": most_similar_shard.peer if most_similar_shard else None,
+            "most_similar_stripe": most_similar_shard.stripe if most_similar_shard else None,
+            "common_chunks": common_with_best,
+            "max_similarity_percent": max_similarity,
+        })
+
+    df = pd.DataFrame(results)
+    df = df.sort_values("max_similarity_percent", ascending=False)
+
+    csv_path = os.path.join(output_dir, output_csv)
+    pdf_path = os.path.join(output_dir, output_pdf)
+
+    df.to_csv(csv_path, index=False)
+
+    values = sorted(df["max_similarity_percent"].tolist())
+    cdf = [(i + 1) / len(values) for i in range(len(values))]
+
+    plt.figure(figsize=(8, 6))
+    plt.plot(values, cdf, marker=".")
+    plt.xlabel("Maximum similarity with any other shard (%)", fontsize=18)
+    plt.ylabel("CDF", fontsize=18)
+    #plt.title("CDF of Maximum Per-Shard Similarity", fontsize=18)
+    plt.xticks(fontsize=18)
+    plt.yticks(fontsize=18)
+    plt.grid(True)
+    plt.tight_layout()
+    plt.savefig(pdf_path, bbox_inches="tight")
+    plt.close()
+
+    print(f"Saved similarity CSV: {csv_path}")
+    print(f"Saved similarity CDF: {pdf_path}")
+
+    return df

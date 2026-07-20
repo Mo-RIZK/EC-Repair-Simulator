@@ -1,11 +1,12 @@
+import os
+
 import yaml
 import random
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 
-from system_builder import SystemBuilder
-from failure_manager import RepairModelSelector
+from system_b_new import SystemBuilder_n, evaluate_storage_before_repair
 from simulation_engine import SimulationEngine
 
 
@@ -18,7 +19,7 @@ def read_and_label_csv(csv_path, mechanism, exp_params):
             df[key] = str(value)
         else:
             df[key] = value
-            
+
     return df
 
 
@@ -28,6 +29,7 @@ def shard_cross_peer_similarity_no_zeros(
     output_file="cross_peer_similarity_whisker.png",
 ):
     shard_list = []
+
     for peer in sorted(peers.keys()):
         for shard in peers[peer]:
             shard_list.append(shard)
@@ -47,6 +49,7 @@ def shard_cross_peer_similarity_no_zeros(
             union = len(s1.elements | s2.elements)
 
             jaccard = (intersection / union) if union > 0 else 0
+
             if jaccard > 0:
                 similarities.append(jaccard * 100)
 
@@ -61,6 +64,7 @@ def shard_cross_peer_similarity_no_zeros(
     print("Number of non-zero pairs:", len(similarities))
 
     plt.figure(figsize=(5, 6))
+
     if len(similarities) > 0:
         plt.boxplot(
             similarities,
@@ -90,6 +94,7 @@ def shard_cross_peer_similarity(
     output_file="cross_peer_similarity_whisker.png",
 ):
     shard_list = []
+
     for peer in sorted(peers.keys()):
         for shard in peers[peer]:
             shard_list.append(shard)
@@ -121,6 +126,7 @@ def shard_cross_peer_similarity(
     print("Standard deviation:", std_sim)
 
     plt.figure(figsize=(5, 6))
+
     if len(similarities) > 0:
         plt.boxplot(
             similarities,
@@ -151,90 +157,152 @@ if __name__ == "__main__":
     experiments = config["experiments"]
     aggregated_dfs = []
 
-    repair_selector = RepairModelSelector()
     engine = SimulationEngine()
 
     mechanism_map = {
         "Balanced": "balanced.csv",
-        "SIM_Aware_Peer": "SIM-peer.csv",
         "SIM_Aware_System": "SIM-system.csv",
-        #"SIM_Aware_System_Load_Balanced": "Global-Schedule.csv",
-        "SIM_Global_MinMax_Load": "MinMax-Load.csv",
-        "SIM_Global_MinMax_Parallel": "MinMax-Parallel.csv",
-        "Min_Max_Download_No_Interference": "MinMax-Download.csv",
-        "SIM_Load_Balance_Threshold": "Semi-SIM-Load.csv"
+        "SIM_WithoutLoad" : "SIM-without-load.csv",
+        "MaxMinMFS": "max-min-mfs.csv",
+        "BAL_F": "BAL_F.csv",
+        "SIM_F": "SIM_F.csv",
+        "SIM_NL_F": "SIM_NL_F.csv",
+        "MaxMin_F": "MaxMin_F.csv",
+        "MaxMinRepairStrategy": "Max-Min.csv",
     }
 
     mechanism_label_map = {
         "Balanced": "Balanced",
-        "SIM_Aware_Peer": "SIM-Peer",
-        "SIM_Aware_System": "SIM-System",
-        # "SIM_Aware_System_Load_Balanced": "Semi-SIM-Heter",
-        "SIM_Global_MinMax_Load": "MinMax-Load",
-        "SIM_Global_MinMax_Parallel": "MinMax-Parallel",
-        "Min_Max_Download_No_Interference": "MinMax-Download",
-        "SIM_Load_Balance_Threshold": "Semi-SIM-Load"
+        "SIM_Aware_System": "SIM-Aware",
+        "SIM_WithoutLoad": "SIM_WithoutLoad",
+        "MaxMinMFS": "Max-Min-MFS",
+        "BAL_F": "BAL_F",
+        "SIM_F": "SIM_F",
+        "MaxMin_F": "MaxMin_F",
+        "SIM_NL_F": "SIM_NL_F",
+        "MaxMinRepairStrategy": "Max-Min",
     }
-
 
     for exp in experiments:
         name = exp["name"]
 
         print(f"\nexperiment {name}")
 
-        seed = exp.get("seed", 42)
+        seed = exp.get("seed", 10)
+
         num_peers = exp["num_peers"]
-        num_shards = exp["num_shards"]
         chunks_per_shard = exp["chunks_per_shard"]
         target_dup = exp["target_dup"]
-        replication_tiers = [tuple(t) for t in exp.get("replication_tiers", [])]
+
         n = exp["n"]
         k = exp["k"]
+
         min_bw = exp["min_bandwidth"]
         max_bw = exp["max_bandwidth"]
-        peer_incoming_bandwidth = exp.get("peer_incoming_bandwidth", 100)
-        peer_outgoing_bandwidth = exp.get("peer_outgoing_bandwidth", 50)
-        min_chunks_per_shard = exp.get("min_chunks_per_shard", 10)
+
+        min_peer_incoming_bandwidth = exp.get(
+            "min_peer_incoming_bandwidth",
+            100,
+        )
+
+        max_peer_incoming_bandwidth = exp.get(
+            "max_peer_incoming_bandwidth",
+            100,
+        )
+
+        min_peer_outgoing_bandwidth = exp.get(
+            "min_peer_outgoing_bandwidth",
+            50,
+        )
+
+        max_peer_outgoing_bandwidth = exp.get(
+            "max_peer_outgoing_bandwidth",
+            50,
+        )
+
+        file_count = exp.get("file_count", 100)
+        size_variation = exp.get("size_variation", 0)
+        total_mb = exp.get("total_mb", 140000)
+        chunk_kb = exp.get("chunk_kb", 256)
 
         print(f"=== Running experiment: {name} with seed {seed} ===")
-        random.seed(seed)
+        print(
+            "Generation parameters: "
+            f"file_count={file_count}, "
+            f"size_variation={size_variation}, "
+            f"total_mb={total_mb}, "
+            f"chunk_kb={chunk_kb}"
+        )
 
-        builder = SystemBuilder(
+        random.seed(seed)
+        GLOBAL_IN_LIST_MBPS = [
+            728 / 8,
+            1152 / 8,
+            100 / 8,
+            312 / 8,
+            1256 / 8,
+            1048 / 8,
+            80 / 8,
+            976 / 8,
+            1384 / 8,
+            120 / 8,
+        ]
+
+        GLOBAL_IN_LIST_MBPS_init = [
+            10240 / 8,
+        ]
+
+        GLOBAL_OUT_MBPS = [10240 / 8]
+
+        PAIRWISE_LIMITS_MBPS = [10240 / 8]
+
+        builder = SystemBuilder_n(
             num_peers=num_peers,
-            num_shards=num_shards,
             chunks_per_shard=chunks_per_shard,
             target_dup=target_dup,
-            replication_tiers=replication_tiers,
             min_bandwidth=min_bw,
             max_bandwidth=max_bw,
-            peer_incoming_bandwidth=peer_incoming_bandwidth,
-            peer_outgoing_bandwidth=peer_outgoing_bandwidth,
-            min_chunks_per_shard=min_chunks_per_shard,
+            min_peer_incoming_bandwidth=min_peer_incoming_bandwidth,
+            max_peer_incoming_bandwidth=max_peer_incoming_bandwidth,
+            min_peer_outgoing_bandwidth=min_peer_outgoing_bandwidth,
+            max_peer_outgoing_bandwidth=max_peer_outgoing_bandwidth,
             seed=seed,
+            file_count=file_count,
+            size_variation=size_variation,
+            total_mb=total_mb,
+            chunk_kb=chunk_kb,
+
+            manual_incoming_bandwidths=GLOBAL_IN_LIST_MBPS,
+            manual_outgoing_bandwidths=GLOBAL_OUT_MBPS,
+            manual_pairwise_bandwidths=PAIRWISE_LIMITS_MBPS,
         )
 
         state = builder.build(n=n, k=k)
-        #builder.assign_stripes_random_balanced()
 
+        for peer in sorted(state.peers.keys()):
+            print(f"{peer}: {len(state.peers[peer])} shards")
 
+        storage_before = evaluate_storage_before_repair(
+            state=state,
+            chunk_kb=chunk_kb,
+        )
 
-        # similarities, mean_sim, std_sim = shard_cross_peer_similarity_no_zeros(
-        #     state.peers,
-        #     experiment_number=name,
-        #     output_file=f"{name}_similarity.png"
-        # )
+        print("Storage before repair (MB):", storage_before["total_storage_mb"])
 
         csv_base = f"{name}_"
 
         for internal_name, suffix in mechanism_map.items():
             csv_path = csv_base + suffix
+
             results = engine.run_all_failures(
                 state=state,
                 repair_model_name=internal_name,
                 n=n,
                 k=k,
             )
+
             engine.write_results_to_csv(results, csv_path)
+
             aggregated_dfs.append(
                 read_and_label_csv(
                     csv_path=csv_path,
@@ -247,4 +315,5 @@ if __name__ == "__main__":
 
     final_df = pd.concat(aggregated_dfs, ignore_index=True)
     final_df.to_csv("shard.csv", index=False)
+
     print("\n=== Aggregated results saved to shard.csv ===")

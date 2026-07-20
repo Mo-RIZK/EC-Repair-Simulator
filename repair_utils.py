@@ -25,6 +25,9 @@ class ActiveTransfer:
     end_time: float
     size_mb: float
 
+    job_id: str = ""
+    phase: str = ""      # "download" or "send"
+
 
 @dataclass(frozen=True)
 class ChunkRepairPlan:
@@ -51,6 +54,10 @@ class RunningTransfer:
     size_mb: float
     remaining_mb: float
     start_time: float
+
+    job_id: str
+    phase: str      # "download" or "send"
+
     current_rate: float = 0.0
 
 
@@ -67,13 +74,175 @@ def build_stripe_to_peers(peers) -> Dict[int, Set[str]]:
     return stripe_to_peers
 
 
+def _select_most_free_space_peer(peers, excluded_peers=None):
+    excluded_peers = excluded_peers or set()
+
+    candidates = []
+    for peer_id, peer_shards in peers.items():
+        if peer_id in excluded_peers:
+            continue
+
+        used_chunks = sum(get_shard_chunk_count(shard) for shard in peer_shards)
+        candidates.append((used_chunks, peer_id))
+
+    if not candidates:
+        return None
+
+    # Least used chunks = most free space
+    return min(candidates, key=lambda x: (x[0], x[1]))[1]
+def _helper_effective_score_inside_plan(
+    helper: str,
+    repair_peer: str,
+    state,
+) -> float:
+    if helper == repair_peer:
+        return float("inf")
+
+    link_bw = state.bandwidth_matrix.get((helper, repair_peer), 0.0)
+    helper_out = state.outgoing_bandwidths.get(helper, 0.0)
+    repair_in = state.incoming_bandwidths.get(repair_peer, 0.0)
+
+    return min(link_bw, helper_out, repair_in)
+
+
+def _select_best_helpers_inside_plan(
+    available_helpers: List[str],
+    repair_peer: str,
+    n: int,
+    state,
+) -> List[str]:
+    if state is None:
+        return sorted(available_helpers)[:n]
+
+    return sorted(
+        available_helpers,
+        key=lambda h: (-_helper_effective_score_inside_plan(h, repair_peer, state), h)
+    )[:n]
+
+
 def build_chunk_repair_plans(
+    repair_peer: str,
+    available_helpers: List[str],
+    n: int,
+    state,
+    other_element_sources: List[str],
+    local_chunk_count: int,
+    missing_chunk_count: int,
+    peers=None,
+    output_target_peer: Optional[str] = None,
+    excluded_destination_peers=None,
+) -> List[ChunkRepairPlan]:
+    """
+    Chunk-level plans with pipelined send.
+
+    The caller provides available helpers only.
+    This function selects the best n helpers internally.
+    """
+    plans: List[ChunkRepairPlan] = []
+
+    selected_helpers = _select_best_helpers_inside_plan(
+        available_helpers=available_helpers,
+        repair_peer=repair_peer,
+        n=n,
+        state=state,
+    )
+
+    helper_senders = [h for h in selected_helpers if h != repair_peer]
+
+    if output_target_peer == "MFF":
+        if peers is None:
+            output_target_peer = None
+        else:
+            output_target_peer = _select_most_free_space_peer(
+                peers=peers,
+                excluded_peers=excluded_destination_peers or set(),
+            )
+
+    # Local chunks
+    for _ in range(max(0, local_chunk_count)):
+        send_flow = None
+
+        if output_target_peer is not None and output_target_peer != repair_peer:
+            send_flow = TransferFlow(
+                src=repair_peer,
+                dst=output_target_peer,
+                size_mb=CHUNK_MB,
+            )
+
+        plans.append(
+            ChunkRepairPlan(
+                repair_flows=tuple(),
+                send_flow=send_flow,
+                kind="local_chunk",
+            )
+        )
+
+    # Direct-source chunks
+    for src_peer in other_element_sources:
+        if src_peer == repair_peer:
+            continue
+
+        send_flow = None
+
+        if output_target_peer is not None and output_target_peer != repair_peer:
+            send_flow = TransferFlow(
+                src=repair_peer,
+                dst=output_target_peer,
+                size_mb=CHUNK_MB,
+            )
+
+        plans.append(
+            ChunkRepairPlan(
+                repair_flows=(
+                    TransferFlow(
+                        src=src_peer,
+                        dst=repair_peer,
+                        size_mb=CHUNK_MB,
+                    ),
+                ),
+                send_flow=send_flow,
+                kind="direct_fetch",
+            )
+        )
+
+    # Missing chunks: helpers contribute concurrently
+    for _ in range(max(0, missing_chunk_count)):
+        repair_flows = tuple(
+            TransferFlow(
+                src=helper,
+                dst=repair_peer,
+                size_mb=CHUNK_MB,
+            )
+            for helper in helper_senders
+        )
+
+        send_flow = None
+
+        if output_target_peer is not None and output_target_peer != repair_peer:
+            send_flow = TransferFlow(
+                src=repair_peer,
+                dst=output_target_peer,
+                size_mb=CHUNK_MB,
+            )
+
+        plans.append(
+            ChunkRepairPlan(
+                repair_flows=repair_flows,
+                send_flow=send_flow,
+                kind="helper_reconstruct",
+            )
+        )
+
+    return plans
+def build_chunk_repair_plans_old(
     repair_peer: str,
     selected_helpers: List[str],
     other_element_sources: List[str],
     local_chunk_count: int,
     missing_chunk_count: int,
+    peers=None,
     output_target_peer: Optional[str] = None,
+    excluded_destination_peers=None,
 ) -> List[ChunkRepairPlan]:
     """
     Chunk-level plans with pipelined send.
@@ -88,9 +257,18 @@ def build_chunk_repair_plans(
     """
     plans: List[ChunkRepairPlan] = []
 
+
     helper_senders = [h for h in selected_helpers if h != repair_peer]
 
     # Local chunks: already available, so only send if needed.
+    if output_target_peer == "MFF":
+        if peers is None:
+            output_target_peer = None
+        else:
+            output_target_peer = _select_most_free_space_peer(
+                peers=peers,
+                excluded_peers=excluded_destination_peers or set(),
+            )
     for _ in range(max(0, local_chunk_count)):
         send_flow = None
         if output_target_peer is not None and output_target_peer != repair_peer:
@@ -369,6 +547,9 @@ def simulate_parallel_shard_jobs(
                     size_mb=flow.size_mb,
                     remaining_mb=flow.size_mb,
                     start_time=t,
+
+                    job_id=job_id,
+                    phase="send",
                 )
                 send_flow_to_job[flow_id] = job_id
             else:
@@ -410,6 +591,9 @@ def simulate_parallel_shard_jobs(
                     size_mb=flow.size_mb,
                     remaining_mb=flow.size_mb,
                     start_time=t,
+
+                    job_id=job_id,
+                    phase="download",
                 )
                 flow_to_repair_group[flow_id] = group_id
                 group_flow_ids.append(flow_id)
@@ -444,6 +628,9 @@ def simulate_parallel_shard_jobs(
                     start_time=rt.start_time,
                     end_time=t,
                     size_mb=rt.size_mb,
+
+                    job_id=rt.job_id,
+                    phase=rt.phase,
                 )
             )
 
