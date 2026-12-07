@@ -7,10 +7,6 @@ from repair_strategies import (
     SimAwareSystemStrategy,
     RepairStrategy,
     SimWithoutLoadStrategy,
-    #SimilarityInterferenceBalancedStrategy,
-    #GlobalSimilarityMinMaxLoadStrategy,
-    #GlobalMinMaxParallelSimilarityStrategy,
-    #GlobalExactBoardMinMaxStrategy,
     DynamicGlobalMaxMinMostFreeSpaceSendStrategy,
     BalancedFixedFastestSendStrategy,
     SimWithoutLoadFixedFastestSendStrategy,
@@ -24,18 +20,14 @@ class SimulationEngine:
     def __init__(self):
         self.strategies = {
             "Balanced": BalancedStrategy(),
-            "SIM_Aware_System": SimAwareSystemStrategy(),
             "SIM_WithoutLoad": SimWithoutLoadStrategy(),
-            #"SIM_Global_MinMax_Load": GlobalSimilarityMinMaxLoadStrategy(),
-            #"SIM_Global_MinMax_Parallel": GlobalMinMaxParallelSimilarityStrategy(),
-            #"Min_Max_Download_No_Interference": GlobalExactBoardMinMaxStrategy(),
-            #"SIM_Load_Balance_Threshold": SimilarityInterferenceBalancedStrategy(),
+            "ASC": DynamicGlobalMaxMinMostFreeSpaceSendStrategy(),
+            "APOLLO": DynamicGlobalMaxMinRepairStrategy(),
+            "SIM_Aware_System": SimAwareSystemStrategy(),
             "BAL_F": BalancedFixedFastestSendStrategy(),
             "SIM_NL_F": SimWithoutLoadFixedFastestSendStrategy(),
             "SIM_F": SimAwareFixedFastestSendStrategy(),
             "MaxMin_F": DynamicGlobalMaxMinFixedFastestSendStrategy(),
-            "MaxMinMFS": DynamicGlobalMaxMinMostFreeSpaceSendStrategy(),
-            "MaxMinRepairStrategy": DynamicGlobalMaxMinRepairStrategy(),
         }
 
     def run_single_failure(
@@ -51,27 +43,6 @@ class SimulationEngine:
 
         strategy: RepairStrategy = self.strategies[repair_model_name]
         return strategy.run(state, failed_peer, n, k)
-
-    def run_all_failures(
-        self,
-        state: SystemState,
-        repair_model_name: str,
-        n: int,
-        k: int,
-    ) -> List[RepairResult]:
-        results = []
-        # consider only the first peer is killed and repair the shards assigned to it
-        for failed_peer in sorted(state.peers.keys())[:1]:
-        #for failed_peer in sorted(state.peers.keys()):
-            result = self.run_single_failure(
-                state=state,
-                failed_peer=failed_peer,
-                repair_model_name=repair_model_name,
-                n=n,
-                k=k,
-            )
-            results.append(result)
-        return results
 
     @staticmethod
     def write_results_to_csv(results: List[RepairResult], csv_path: str) -> None:

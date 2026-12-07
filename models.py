@@ -46,12 +46,3 @@ class RepairResult:
     peer_storage_after: str = ""
     shard_download_times: str = ""
     shard_send_times: str = ""
-
-
-@dataclass
-class SimilarityShardSim:
-    shard: object
-    preferred_peer: str
-    matches: Set[str]
-    similarity_local: int
-    total_cids: int

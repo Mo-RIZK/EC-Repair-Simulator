@@ -1,22 +1,29 @@
 experiments:
-- name: exp1
-  seed: 10
+- seed: 10
   num_peers: 26
-  num_shards: 5000
   chunks_per_shard: 400
-  file_count: 100
-  size_variation: 0.9
+  file_count: 50
+  size_variation: 0
   total_mb: 50000
   chunk_kb: 256
-  target_dup: 0.7
-  num_tiers: 2
+  target_dup: 0
+  environment: HOM10
+  failure_strategy: first
+  fixed_peer: P0
+  shuffle_allocs: true
+  strategies:
+  - Balanced
+  - SIM_WithoutLoad
+  - ASC
+  - APOLLO
   n: 10
   k: 4
-  min_bandwidth: 500000
-  max_bandwidth: 500000
-  min_peer_incoming_bandwidth: 2
-  max_peer_incoming_bandwidth: 1700
-  min_peer_outgoing_bandwidth: 1000000
-  max_peer_outgoing_bandwidth: 1000000
-  min_chunks_per_shard: 10
-  replication_tiers: [[0.618, 2], [0.382, 1]]
+  name: exp1
+  network:
+    upload_mbps:
+    - 10000
+    - 10000
+    download_ratio:
+    - 1
+    - 1
+    pairwise_mbps: 10000

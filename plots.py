@@ -1,1058 +1,220 @@
-import pandas as pd
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import seaborn as sns
-import numpy as np
+"""Plot simulator results, holding all other configuration parameters fixed."""
+import argparse
+import ast
+import hashlib
 import re
-import os
+from pathlib import Path
 
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 
-def setup_style():
-    sns.set_theme(
-        style="whitegrid",
-        context="paper",
-        font_scale=0.9
-    )
-
-
-def safe_filename(s: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_.-]+", "_", str(s))
-
-
-# ==========================
-# Unit conversion
-# ==========================
-def mb_to_gb(series: pd.Series) -> pd.Series:
-    return series / 1024
-
-
-def traffic_blocks_to_gb(series: pd.Series) -> pd.Series:
-    """
-    Historical name.
-
-    Your CSV traffic values are in MB because CHUNK_MB = 0.25.
-    Therefore MB -> GB = divide by 1024.
-    """
-    return series / 1024
-
-
-# ==========================
-# Normalization placeholders
-# ==========================
-def normalize_metric(series: pd.Series, metric: str, group: pd.DataFrame) -> pd.Series:
-    if metric == "Overall traffic IN":
-        num_shards = group["num_shards"].iloc[0]
-        num_peers = group["num_peers"].iloc[0]
-        chunks_per_shard = group["chunks_per_shard"].iloc[0]
-        n = group["n"].iloc[0]
-
-        normalization_factor = (
-            num_shards * n * chunks_per_shard * 0.25 / num_peers
-        ) / 1024
-
-        return series / normalization_factor
-
-    elif metric == "Overall traffic OUT":
-        num_shards = group["num_shards"].iloc[0]
-        num_peers = group["num_peers"].iloc[0]
-        chunks_per_shard = group["chunks_per_shard"].iloc[0]
-
-        normalization_factor = (
-            num_shards * chunks_per_shard * 0.25 / num_peers
-        ) / 1024
-
-        return series / normalization_factor
-
-    return series
-
-
-# ==========================
-# Mechanism renaming
-# ==========================
-MECH_RENAME = {
-    "best_similarities_fit": "MSR",
-    "random_best_fit": "RBR",
-    "similarities_balanced": "SBR"
+ALIASES = {'Balanced': 'BAL', 'SIM_WithoutLoad': 'DEDUP'}
+ORDER = ['BAL', 'DEDUP', 'ASC', 'APOLLO']
+METRICS = {
+    'Total Repair Time': ('Repair time (s)', 1),
+    **{c: (c + ' (GiB)', 1024) for c in (
+        'Overall repair traffic', 'Overall traffic IN', 'Overall traffic OUT',
+        'Avoided Repair Traffic', 'Storage Before Repair', 'Storage After Repair',
+        'Storage Saved After Repair', 'Min repairing peer traffic',
+        'Max repairing peer traffic', 'Total Max Helper Traffic', 'Total Min Helper Traffic')},
+    'Max contributor: count': ('Maximum contributor count', 1),
+    'Min contributor: count': ('Minimum contributor count', 1),
+    'Mean Download Time': ('Mean shard download time (s)', 1),
+    'Mean Send Time': ('Mean shard send time (s)', 1),
 }
+ARRAYS = {'Download Time': ('Shard download time (s)', 1),
+          'Send Time': ('Shard send time (s)', 1),
+          'Peer Storage Before': ('Peer storage before repair (GiB)', 4096),
+          'Peer Storage After': ('Peer storage after repair (GiB)', 4096)}
+EXCLUDED = set(METRICS) | set(ARRAYS) | {
+    'Mechanism', 'Repair Peer', 'name', 'seed', 'strategies', 'num_shards',
+    'failed_shard_capacity_mib', 'Environment', 'n', 'k', 'network', 'environment'}
+LABELS = {'target_dup': 'Duplication ratio', 'network_configuration': 'Network environment',
+          'rs': 'Reed–Solomon configuration', 'num_peers': 'Number of peers',
+          'total_mb': 'Original dataset size (MiB)', 'chunks_per_shard': 'Chunks per shard',
+          'file_count': 'Number of files', 'size_variation': 'File size variation'}
 
 
-def rename_mechanisms(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df["Mechanism"] = df["Mechanism"].map(MECH_RENAME).fillna(df["Mechanism"])
+def slug(value):
+    return re.sub(r'[^a-zA-Z0-9_-]+', '_', str(value)).strip('_') or 'all'
+
+
+def parse_values(value):
+    if pd.isna(value) or not str(value).strip():
+        return []
+    try:
+        parsed = ast.literal_eval(str(value))
+        if isinstance(parsed, (list, tuple)):
+            return [float(v) for v in parsed]
+        return [float(parsed)]
+    except (ValueError, SyntaxError, TypeError):
+        return [float(v) for v in str(value).split(',') if v.strip()]
+
+
+def load_results(path):
+    df = pd.read_csv(path)
+    if 'Mechanism' not in df:
+        raise ValueError('Missing Mechanism column in shard.csv')
+    df['Mechanism'] = df['Mechanism'].replace(ALIASES)
+    if {'n', 'k'} <= set(df):
+        df['rs'] = [f'RS({n},{k})' for n, k in zip(df.n, df.k)]
+    env = df.get('environment', df.get('Environment', pd.Series('Network', index=df.index)))
+    if 'network' in df:
+        # Distinguish changed network definitions even when names are reused.
+        network = df['network'].map(lambda x: repr(sorted(ast.literal_eval(x).items())) if isinstance(x, str) else str(x))
+        df['network_configuration'] = env.astype(str)
+        for name in env.unique():
+            mask = env == name
+            if network[mask].nunique() > 1:
+                df.loc[mask, 'network_configuration'] = [f'{name} ({v})' for v in network[mask]]
+    else:
+        df['network_configuration'] = env.astype(str)
+    for col, target in [('Download Time', 'Mean Download Time'), ('Send Time', 'Mean Send Time')]:
+        if col in df:
+            df[target] = df[col].map(lambda v: np.mean(a) if (a := parse_values(v)) else np.nan)
+    for col in METRICS.keys() & set(df):
+        df[col] = pd.to_numeric(df[col], errors='coerce').replace([np.inf, -np.inf], np.nan)
     return df
 
 
-# ==========================
-# Plot helpers
-# ==========================
-def save_single_plot(ax, folder_path, plot_name):
-    plt.tight_layout()
-    plt.savefig(os.path.join(folder_path, plot_name), dpi=300, bbox_inches="tight")
-    plt.close()
-
-
-def set_safe_ylim(ax, values, margin=1.05):
-    y_max = values.max()
-
-    if pd.isna(y_max) or y_max <= 0:
-        ax.set_ylim(0, 1)
+def groups(df, columns):
+    if not columns:
+        yield (), df
     else:
-        ax.set_ylim(0, y_max * margin)
+        yield from df.groupby(columns[0] if len(columns) == 1 else columns, dropna=False, sort=False)
 
 
-# ==========================
-# Draw individual plots
-# ==========================
-def draw_individual_plots(group: pd.DataFrame, config_cols: list):
+def folder_for(root, columns, key):
+    key = key if isinstance(key, tuple) else (key,)
+    description = dict(zip(columns, key))
+    digest = hashlib.sha256(repr(description).encode()).hexdigest()[:12]
+    folder = root / digest
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / 'configuration.txt').write_text('\n'.join(f'{k}: {v}' for k, v in description.items()) + '\n')
+    return folder
 
-    group = rename_mechanisms(group)
 
-    traffic_metrics = ["Overall traffic IN", "Overall traffic OUT"]
-    min_max_metrics = ["Min repairing peer traffic", "Max repairing peer traffic"]
+def mechanisms(df):
+    names = df.Mechanism.unique().tolist()
+    return [m for m in ORDER if m in names] + sorted(set(names) - set(ORDER))
 
-    avoided_metric = "Avoided Repair Traffic"
 
-    # Backward compatibility if older CSV still has old name
-    if avoided_metric not in group.columns and "Overall storage saved" in group.columns:
-        group = group.rename(columns={"Overall storage saved": avoided_metric})
+def save(fig, path, formats):
+    fig.tight_layout()
+    for fmt in formats:
+        fig.savefig(path.with_suffix('.' + fmt), dpi=300, bbox_inches='tight')
+    plt.close(fig)
 
-    storage_metrics = [
-        "Storage Before Repair",
-        "Storage After Repair",
-        "Storage Saved After Repair",
-    ]
 
-    helper_metrics = ["Total Min Helper Traffic", "Total Max Helper Traffic"]
+def summarize(df, metric, divisor, columns):
+    data = df[columns + [metric]].copy()
+    data[metric] /= divisor
+    return data.groupby(columns, dropna=False)[metric].agg(['mean', 'std', 'count']).reset_index()
 
-    safe_cfg = "_".join(safe_filename(group[c].iloc[0]) for c in config_cols)
-    folder_path = f"Figures_shard_{safe_cfg}"
-    os.makedirs(folder_path, exist_ok=True)
-    draw_shard_phase_time_distributions(group, folder_path)
-    draw_peer_storage_variation(group, folder_path)
-    # ==========================
-    # 1 & 2 Traffic IN/OUT
-    # ==========================
-    for normalized in [True, False]:
-        for metric in traffic_metrics:
 
-            if metric not in group.columns:
+def ordered(values):
+    def key(v):
+        if isinstance(v, (int, float, np.number)):
+            return (0, float(v))
+        return (1, tuple(int(x) if x.isdigit() else x.lower() for x in re.split(r'(\d+)', str(v))))
+    return sorted(values, key=key)
+
+
+def plot_metric(df, metric, folder, formats, styles, axis=None):
+    label, divisor = METRICS[metric]
+    columns = ([axis] if axis else []) + ['Mechanism']
+    stats = summarize(df, metric, divisor, columns)
+    stats.to_csv(folder / (slug(metric) + '_statistics.csv'), index=False)
+    if not stats['mean'].notna().any():
+        return
+    fig, ax = plt.subplots(figsize=(7, 4))
+    names = mechanisms(df)
+    if axis:
+        values = ordered(df[axis].dropna().unique())
+        numeric = pd.api.types.is_numeric_dtype(df[axis])
+        positions = np.asarray(values, dtype=float) if numeric else np.arange(len(values))
+        for name in names:
+            sub = stats[stats.Mechanism == name].set_index(axis).reindex(values)
+            ax.errorbar(positions, sub['mean'], yerr=sub['std'].fillna(0),
+                        label=name, marker=styles[name][1], color=styles[name][0], capsize=3)
+        ax.set_xticks(positions, [str(v) for v in values], rotation=20 if not numeric else 0)
+        ax.set_xlabel(LABELS.get(axis, axis))
+        ax.legend()
+    else:
+        sub = stats.set_index('Mechanism').reindex(names)
+        ax.bar(names, sub['mean'], yerr=sub['std'].fillna(0), capsize=3,
+               color=[styles[m][0] for m in names])
+    ax.set_ylabel(label)
+    ax.grid(axis='y', alpha=.25)
+    save(fig, folder / slug(metric), formats)
+
+
+def plot_distributions(df, folder, formats, styles):
+    for col, (label, divisor) in ARRAYS.items():
+        if col not in df:
+            continue
+        names, arrays = [], []
+        for name in mechanisms(df):
+            values = [v / divisor for raw in df.loc[df.Mechanism == name, col]
+                      for v in parse_values(raw) if np.isfinite(v)]
+            if values:
+                names.append(name)
+                arrays.append(values)
+        if not arrays:
+            continue
+        fig, ax = plt.subplots(figsize=(7, 4))
+        boxes = ax.boxplot(arrays, patch_artist=True)
+        for box, name in zip(boxes['boxes'], names):
+            box.set_facecolor(styles[name][0])
+        ax.set_xticks(range(1, len(names)+1), names)
+        ax.set_ylabel(label)
+        ax.grid(axis='y', alpha=.25)
+        save(fig, folder / slug(col), formats)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--results', default=None, help='Results directory or shard.csv')
+    parser.add_argument('--output', default=None)
+    parser.add_argument('--formats', nargs='+', choices=['png', 'pdf', 'svg'], default=['png', 'pdf'])
+    parser.add_argument('--axis', nargs='+', help='Only compare these configuration columns')
+    parser.add_argument('--comparisons-only', action='store_true')
+    args = parser.parse_args()
+    source = Path(args.results or ('.' if Path('shard.csv').exists() else 'Results'))
+    source = source / 'shard.csv' if source.is_dir() else source
+    df = load_results(source)
+    root = Path(args.output) if args.output else source.parent / 'Figures'
+    config = [c for c in df.columns if c not in EXCLUDED]
+    varying = [c for c in config if df[c].nunique() > 1]
+    if args.axis:
+        unknown = set(args.axis) - set(config)
+        if unknown:
+            parser.error(f'Unknown comparison axes: {sorted(unknown)}')
+        varying = [c for c in varying if c in args.axis]
+    metrics = [c for c in METRICS if c in df]
+    palette = plt.get_cmap('tab10').colors
+    markers = ['s', '^', 'D', 'o', 'v', 'P', 'X', '*', '<', '>']
+    names = ORDER + sorted(set(mechanisms(df)) - set(ORDER))
+    styles = {m: (palette[i % len(palette)], markers[i % len(markers)]) for i, m in enumerate(names)}
+    if not args.comparisons_only:
+        for key, group in groups(df, config):
+            folder = folder_for(root / 'individual', config, key)
+            for metric in metrics:
+                plot_metric(group, metric, folder, args.formats, styles)
+            plot_distributions(group, folder, args.formats, styles)
+    for axis in varying:
+        fixed = [c for c in config if c != axis]
+        for key, group in groups(df, fixed):
+            if group[axis].nunique() < 2:
                 continue
+            folder = folder_for(root / ('vs_' + slug(axis)), fixed, key)
+            for metric in metrics:
+                plot_metric(group, metric, folder, args.formats, styles, axis)
+    print(f'Figures saved to {root}; varying parameters: {varying}')
 
-            fig, ax = plt.subplots(figsize=(4, 4))
-            group_metric = group.copy()
 
-            group_metric[metric] = traffic_blocks_to_gb(group_metric[metric])
-
-            if normalized:
-                group_metric[metric] = normalize_metric(
-                    group_metric[metric],
-                    metric,
-                    group_metric
-                )
-
-            sns.boxplot(
-                data=group_metric,
-                x="Mechanism",
-                y=metric,
-                hue="Mechanism",
-                dodge=False,
-                width=0.4,
-                linewidth=0.8,
-                fliersize=2,
-                palette="Set2",
-                ax=ax
-            )
-
-            if ax.legend_:
-                ax.legend_.remove()
-
-            ax.set_xlabel("")
-            ax.tick_params(axis="x", rotation=25, labelsize=8)
-            ax.tick_params(axis="y", labelsize=8)
-
-            if normalized:
-                ax.set_ylabel(f"{metric} (normalized)", fontsize=9)
-                ax.set_ylim(0, 1.05)
-                ax.set_yticks(np.linspace(0, 1, 6))
-            else:
-                y_max = group_metric[metric].max()
-                ax.set_ylabel(f"{metric} (GB)", fontsize=9)
-                ax.set_ylim(0, y_max * 1.05 if y_max > 0 else 1)
-                ax.set_yticks(np.linspace(0, ax.get_ylim()[1], 10))
-
-                if metric == "Overall traffic IN":
-                    num_shards = group["num_shards"].iloc[0]
-                    num_peers = group["num_peers"].iloc[0]
-                    n = group["n"].iloc[0]
-
-                    ax.legend(fontsize=8, loc="best")
-
-            suffix = "normalized" if normalized else "raw"
-            save_single_plot(ax, folder_path, f"{safe_filename(metric)}_{suffix}.png")
-
-    # ==========================
-    # 3 Repair traffic per peer
-    # ==========================
-    available_min_max = [m for m in min_max_metrics if m in group.columns]
-
-    if available_min_max:
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        group_metric = group.copy()
-
-        for metric in available_min_max:
-            group_metric[metric] = traffic_blocks_to_gb(group_metric[metric])
-
-        df_repair_combined = group_metric.melt(
-            id_vars=["Mechanism"],
-            value_vars=available_min_max,
-            var_name="Repair Traffic Type",
-            value_name="Traffic (GB)"
-        )
-
-        sns.boxplot(
-            data=df_repair_combined,
-            x="Mechanism",
-            y="Traffic (GB)",
-            hue="Mechanism",
-            dodge=False,
-            width=0.4,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("")
-        ax.set_ylabel("Repair traffic per peer (GB)", fontsize=9)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, df_repair_combined["Traffic (GB)"])
-
-        if ax.legend_:
-            ax.legend_.remove()
-
-        save_single_plot(ax, folder_path, "Repair_traffic.png")
-
-    # ==========================
-    # 4 Avoided repair traffic
-    # ==========================
-    if avoided_metric in group.columns:
-
-        fig, ax = plt.subplots(figsize=(4, 4))
-        group_metric = group.copy()
-
-        group_metric[avoided_metric] = traffic_blocks_to_gb(
-            group_metric[avoided_metric]
-        )
-
-        sns.boxplot(
-            data=group_metric,
-            x="Mechanism",
-            y=avoided_metric,
-            hue="Mechanism",
-            dodge=False,
-            width=0.4,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("")
-        ax.set_ylabel("Avoided repair traffic (GB)", fontsize=9)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, group_metric[avoided_metric])
-
-        if ax.legend_:
-            ax.legend_.remove()
-
-        save_single_plot(ax, folder_path, "Avoided_Repair_Traffic.png")
-
-    # ==========================
-    # 4b Storage before / after / saved
-    # ==========================
-    available_storage_metrics = [
-        m for m in storage_metrics
-        if m in group.columns
-    ]
-
-    if available_storage_metrics:
-
-        group_metric = group.copy()
-
-        for metric in available_storage_metrics:
-            group_metric[metric] = mb_to_gb(group_metric[metric])
-
-        df_storage = group_metric.melt(
-            id_vars=["Mechanism"],
-            value_vars=available_storage_metrics,
-            var_name="Storage Metric",
-            value_name="Storage (GB)"
-        )
-
-        fig, ax = plt.subplots(figsize=(5, 4))
-
-        sns.boxplot(
-            data=df_storage,
-            x="Mechanism",
-            y="Storage (GB)",
-            hue="Storage Metric",
-            width=0.55,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("")
-        ax.set_ylabel("Storage (GB)", fontsize=9)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, df_storage["Storage (GB)"])
-
-        ax.legend(
-            title="Metric",
-            fontsize=7,
-            title_fontsize=8,
-            loc="best"
-        )
-
-        save_single_plot(ax, folder_path, "Storage_Before_After_Saved.png")
-
-    # ==========================
-    # 4c True storage saved only
-    # ==========================
-    if "Storage Saved After Repair" in group.columns:
-
-        fig, ax = plt.subplots(figsize=(4, 4))
-        group_metric = group.copy()
-
-        group_metric["Storage Saved After Repair"] = mb_to_gb(
-            group_metric["Storage Saved After Repair"]
-        )
-
-        sns.boxplot(
-            data=group_metric,
-            x="Mechanism",
-            y="Storage Saved After Repair",
-            hue="Mechanism",
-            dodge=False,
-            width=0.4,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("")
-        ax.set_ylabel("True storage saved (GB)", fontsize=9)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, group_metric["Storage Saved After Repair"])
-
-        if ax.legend_:
-            ax.legend_.remove()
-
-        save_single_plot(ax, folder_path, "True_Storage_Saved.png")
-
-    # ==========================
-    # 5 Helper traffic
-    # ==========================
-    available_helper_metrics = [m for m in helper_metrics if m in group.columns]
-
-    if available_helper_metrics:
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        group_metric = group.copy()
-
-        for metric in available_helper_metrics:
-            group_metric[metric] = traffic_blocks_to_gb(group_metric[metric])
-
-        df_helper_combined = group_metric.melt(
-            id_vars=["Mechanism"],
-            value_vars=available_helper_metrics,
-            var_name="Helper Traffic Type",
-            value_name="Traffic (GB)"
-        )
-
-        sns.boxplot(
-            data=df_helper_combined,
-            x="Mechanism",
-            y="Traffic (GB)",
-            hue="Mechanism",
-            dodge=False,
-            width=0.4,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("")
-        ax.set_ylabel("Helper traffic (GB)", fontsize=9)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, df_helper_combined["Traffic (GB)"])
-
-        if ax.legend_:
-            ax.legend_.remove()
-
-        save_single_plot(ax, folder_path, "Helper_Min_Max.png")
-
-    # ==========================
-    # 6 Total repair traffic
-    # ==========================
-    if "Overall repair traffic" in group.columns:
-
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        group_metric = group.copy()
-
-        group_metric["Overall repair traffic"] = traffic_blocks_to_gb(
-            group_metric["Overall repair traffic"]
-        )
-
-        sns.boxplot(
-            data=group_metric,
-            x="Mechanism",
-            y="Overall repair traffic",
-            hue="Mechanism",
-            dodge=False,
-            width=0.4,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("")
-        ax.set_ylabel("Total repair traffic (GB)", fontsize=9)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, group_metric["Overall repair traffic"])
-
-        if ax.legend_:
-            ax.legend_.remove()
-
-        save_single_plot(ax, folder_path, "Total_Repair_Traffic.png")
-
-    # ==========================
-    # 7 Repair time per mechanism
-    # ==========================
-    if "Total Repair Time" in group.columns:
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        # Keep the same order as the other plots
-        mechanism_order = group["Mechanism"].drop_duplicates().tolist()
-
-        sns.barplot(
-            data=group,
-            x="Mechanism",
-            y="Total Repair Time",
-            order=mechanism_order,
-            estimator=np.mean,
-            errorbar=None,
-            hue="Mechanism",
-            palette="Set2",
-            dodge=False,
-            legend=False,
-            ax=ax,
-        )
-
-        ax.set_xlabel("")
-        ax.set_ylabel("Total repair time", fontsize=9)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, group["Total Repair Time"])
-
-        save_single_plot(
-            ax,
-            folder_path,
-            "RepairTime_per_Mechanism.png",
-        )
-
-
-def draw_repair_time_vs_duplication(df: pd.DataFrame):
-
-    df = rename_mechanisms(df)
-
-    if "Total Repair Time" not in df.columns or "target_dup" not in df.columns:
-        return
-
-    config_cols_without_dup = [
-        "num_peers",
-        "num_shards",
-        "chunks_per_shard",
-        "n",
-        "k",
-        "num_tiers",
-        "min_bandwidth",
-        "max_bandwidth",
-        "min_peer_incoming_bandwidth",
-        "max_peer_incoming_bandwidth",
-        "min_peer_outgoing_bandwidth",
-        "max_peer_outgoing_bandwidth"
-    ]
-
-    grouped = df.groupby(config_cols_without_dup)
-
-    print(f"Total groups for repair-time-vs-duplication plot: {grouped.ngroups}")
-
-    for _, group in grouped:
-
-        if group["target_dup"].nunique() < 2:
-            continue
-
-        safe_cfg = "_".join(
-            safe_filename(group[c].iloc[0])
-            for c in config_cols_without_dup
-        )
-
-        folder_path = f"Figures_shard_{safe_cfg}"
-        os.makedirs(folder_path, exist_ok=True)
-
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        sns.boxplot(
-            data=group,
-            x="target_dup",
-            y="Total Repair Time",
-            hue="Mechanism",
-            width=0.55,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("Duplication factor", fontsize=9)
-        ax.set_ylabel("Total repair time", fontsize=9)
-        ax.tick_params(axis="x", labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, group["Total Repair Time"])
-
-        ax.legend(
-            title="Mechanism",
-            fontsize=8,
-            title_fontsize=8,
-            loc="best"
-        )
-
-        save_single_plot(
-            ax,
-            folder_path,
-            "RepairTime_vs_DuplicationFactor.png"
-        )
-
-
-def draw_storage_saved_vs_duplication(df: pd.DataFrame):
-
-    df = rename_mechanisms(df)
-
-    metric = "Storage Saved After Repair"
-
-    if metric not in df.columns or "target_dup" not in df.columns:
-        return
-
-    config_cols_without_dup = [
-        "num_peers",
-        "num_shards",
-        "chunks_per_shard",
-        "n",
-        "k",
-        "num_tiers",
-        "min_bandwidth",
-        "max_bandwidth",
-        "min_peer_incoming_bandwidth",
-        "max_peer_incoming_bandwidth",
-        "min_peer_outgoing_bandwidth",
-        "max_peer_outgoing_bandwidth"
-    ]
-
-    grouped = df.groupby(config_cols_without_dup)
-
-    print(f"Total groups for storage-saved-vs-duplication plot: {grouped.ngroups}")
-
-    for _, group in grouped:
-
-        if group["target_dup"].nunique() < 2:
-            continue
-
-        group_metric = group.copy()
-        group_metric[metric] = mb_to_gb(group_metric[metric])
-
-        safe_cfg = "_".join(
-            safe_filename(group[c].iloc[0])
-            for c in config_cols_without_dup
-        )
-
-        folder_path = f"Figures_shard_{safe_cfg}"
-        os.makedirs(folder_path, exist_ok=True)
-
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        sns.boxplot(
-            data=group_metric,
-            x="target_dup",
-            y=metric,
-            hue="Mechanism",
-            width=0.55,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("Duplication factor", fontsize=9)
-        ax.set_ylabel("True storage saved (GB)", fontsize=9)
-        ax.tick_params(axis="x", labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, group_metric[metric])
-
-        ax.legend(
-            title="Mechanism",
-            fontsize=8,
-            title_fontsize=8,
-            loc="best"
-        )
-
-        save_single_plot(
-            ax,
-            folder_path,
-            "StorageSaved_vs_DuplicationFactor.png"
-        )
-
-
-def draw_repair_time_vs_num_peers(df: pd.DataFrame):
-
-    df = rename_mechanisms(df)
-
-    if "Total Repair Time" not in df.columns or "num_peers" not in df.columns:
-        return
-
-    config_cols_without_num_peers = [
-        "num_shards",
-        "chunks_per_shard",
-        "target_dup",
-        "n",
-        "k",
-        "num_tiers",
-        "min_bandwidth",
-        "max_bandwidth",
-        "min_peer_incoming_bandwidth",
-        "max_peer_incoming_bandwidth",
-        "min_peer_outgoing_bandwidth",
-        "max_peer_outgoing_bandwidth"
-    ]
-
-    grouped = df.groupby(config_cols_without_num_peers)
-
-    print(f"Total groups for repair-time-vs-num-peers plot: {grouped.ngroups}")
-
-    for _, group in grouped:
-
-        if group["num_peers"].nunique() < 2:
-            continue
-
-        safe_cfg = "_".join(
-            safe_filename(group[c].iloc[0])
-            for c in config_cols_without_num_peers
-        )
-
-        folder_path = f"Figures_shard_num_peers_{safe_cfg}"
-        os.makedirs(folder_path, exist_ok=True)
-
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        sns.boxplot(
-            data=group,
-            x="num_peers",
-            y="Total Repair Time",
-            hue="Mechanism",
-            width=0.55,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("Number of peers", fontsize=9)
-        ax.set_ylabel("Total repair time", fontsize=9)
-        ax.tick_params(axis="x", labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, group["Total Repair Time"])
-
-        ax.legend(
-            title="Mechanism",
-            fontsize=8,
-            title_fontsize=8,
-            loc="best"
-        )
-
-        save_single_plot(
-            ax,
-            folder_path,
-            "RepairTime_vs_NumPeers.png"
-        )
-
-
-
-def _explode_phase_times(
-    group: pd.DataFrame,
-    time_col: str,
-    value_name: str,
-) -> pd.DataFrame:
-    rows = []
-
-    for _, row in group.iterrows():
-        mechanism = row["Mechanism"]
-        raw_value = row.get(time_col, "")
-
-        if pd.isna(raw_value) or str(raw_value).strip() == "":
-            continue
-
-        times = [
-            float(x)
-            for x in str(raw_value).split(",")
-            if str(x).strip() != ""
-        ]
-
-        for shard_idx, t in enumerate(times):
-            rows.append({
-                "Mechanism": mechanism,
-                "Shard Index": shard_idx,
-                value_name: t,
-            })
-
-    return pd.DataFrame(rows)
-
-def _explode_peer_storage_values(
-    group: pd.DataFrame,
-    storage_col: str,
-    phase_name: str,
-) -> pd.DataFrame:
-    rows = []
-
-    for run_id, (_, row) in enumerate(group.iterrows()):
-        mechanism = row["Mechanism"]
-        raw_value = row.get(storage_col, "")
-
-        if pd.isna(raw_value) or str(raw_value).strip() == "":
-            continue
-
-        values = [
-            float(x.strip())
-            for x in str(raw_value).split(",")
-            if x.strip() != ""
-        ]
-
-        for peer_idx, chunks in enumerate(values):
-            rows.append({
-                "Run ID": run_id,
-                "Mechanism": mechanism,
-                "Peer Index": peer_idx,
-                "Phase": phase_name,
-                "Storage Chunks": chunks,
-                "Storage MB": chunks * 0.25,
-                "Storage GB": chunks * 0.25 / 1024,
-            })
-
-    return pd.DataFrame(rows)
-
-
-def draw_peer_storage_variation(group: pd.DataFrame, folder_path: str):
-    group = rename_mechanisms(group)
-
-    before_col = "Peer Storage Before"
-    after_col = "Peer Storage After"
-
-    if before_col not in group.columns or after_col not in group.columns:
-        return
-
-    before_df = _explode_peer_storage_values(
-        group=group,
-        storage_col=before_col,
-        phase_name="Before repair",
-    )
-
-    after_df = _explode_peer_storage_values(
-        group=group,
-        storage_col=after_col,
-        phase_name="After repair",
-    )
-
-    storage_df = pd.concat([before_df, after_df], ignore_index=True)
-
-    if storage_df.empty:
-        return
-
-    fig, ax = plt.subplots(figsize=(5, 4))
-
-    sns.boxplot(
-        data=storage_df,
-        x="Mechanism",
-        y="Storage GB",
-        hue="Phase",
-        width=0.55,
-        palette="Set2",
-        linewidth=0.8,
-        fliersize=2,
-        ax=ax,
-    )
-
-    ax.set_xlabel("")
-    ax.set_ylabel("Unique data stored per peer (GB)", fontsize=9)
-    ax.tick_params(axis="x", rotation=25, labelsize=8)
-    ax.tick_params(axis="y", labelsize=8)
-
-    set_safe_ylim(ax, storage_df["Storage GB"])
-
-    per_run_totals = (
-        storage_df
-        .groupby(["Mechanism", "Run ID", "Phase"])["Storage MB"]
-        .sum()
-        .reset_index()
-        .pivot_table(
-            index=["Mechanism", "Run ID"],
-            columns="Phase",
-            values="Storage MB",
-            aggfunc="first",
-        )
-        .reset_index()
-    )
-
-    if (
-        "Before repair" in per_run_totals.columns
-        and "After repair" in per_run_totals.columns
-    ):
-        per_run_totals["Difference MB"] = (
-            per_run_totals["Before repair"]
-            - per_run_totals["After repair"]
-        )
-
-        summary = (
-            per_run_totals
-            .groupby("Mechanism")["Difference MB"]
-            .mean()
-        )
-
-        ymin, ymax = ax.get_ylim()
-        ax.set_ylim(ymin, ymax * 1.15)
-
-        ticks = ax.get_xticks()
-        labels = [t.get_text() for t in ax.get_xticklabels()]
-
-        for x, label in zip(ticks, labels):
-            if label not in summary.index:
-                continue
-
-            diff_mb = summary.loc[label]
-
-            ax.text(
-                x,
-                ymax * 1.04,
-                f"{diff_mb:.1f} MB",
-                ha="center",
-                va="bottom",
-                fontsize=6,
-                fontweight="bold",
-            )
-
-    ax.legend(
-        title="Phase",
-        fontsize=7,
-        title_fontsize=8,
-        loc="best",
-    )
-
-    save_single_plot(
-        ax,
-        folder_path,
-        "Peer_Storage_Variation_Before_After.png",
-    )
-
-def draw_shard_phase_time_distributions(group: pd.DataFrame, folder_path: str):
-    group = rename_mechanisms(group)
-
-    phase_configs = [
-        ("Download Time", "Download time per shard", "Shard_Download_Time_Distribution.png"),
-        ("Send Time", "Send time per shard", "Shard_Send_Time_Distribution.png"),
-    ]
-
-    for time_col, ylabel, filename in phase_configs:
-        if time_col not in group.columns:
-            continue
-
-        phase_df = _explode_phase_times(
-            group=group,
-            time_col=time_col,
-            value_name=ylabel,
-        )
-
-        if phase_df.empty:
-            continue
-
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        sns.boxplot(
-            data=phase_df,
-            x="Mechanism",
-            y=ylabel,
-            hue="Mechanism",
-            dodge=False,
-            width=0.45,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax,
-        )
-
-        ax.set_xlabel("")
-        ax.set_ylabel(ylabel, fontsize=9)
-        ax.tick_params(axis="x", rotation=25, labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, phase_df[ylabel])
-
-        if ax.legend_:
-            ax.legend_.remove()
-
-        save_single_plot(ax, folder_path, filename)
-
-
-def draw_storage_saved_vs_num_peers(df: pd.DataFrame):
-
-    df = rename_mechanisms(df)
-
-    metric = "Storage Saved After Repair"
-
-    if metric not in df.columns or "num_peers" not in df.columns:
-        return
-
-    config_cols_without_num_peers = [
-        "num_shards",
-        "chunks_per_shard",
-        "target_dup",
-        "n",
-        "k",
-        "num_tiers",
-        "min_bandwidth",
-        "max_bandwidth",
-        "min_peer_incoming_bandwidth",
-        "max_peer_incoming_bandwidth",
-        "min_peer_outgoing_bandwidth",
-        "max_peer_outgoing_bandwidth"
-    ]
-
-    grouped = df.groupby(config_cols_without_num_peers)
-
-    print(f"Total groups for storage-saved-vs-num-peers plot: {grouped.ngroups}")
-
-    for _, group in grouped:
-
-        if group["num_peers"].nunique() < 2:
-            continue
-
-        group_metric = group.copy()
-        group_metric[metric] = mb_to_gb(group_metric[metric])
-
-        safe_cfg = "_".join(
-            safe_filename(group[c].iloc[0])
-            for c in config_cols_without_num_peers
-        )
-
-        folder_path = f"Figures_shard_num_peers_{safe_cfg}"
-        os.makedirs(folder_path, exist_ok=True)
-
-        fig, ax = plt.subplots(figsize=(4, 4))
-
-        sns.boxplot(
-            data=group_metric,
-            x="num_peers",
-            y=metric,
-            hue="Mechanism",
-            width=0.55,
-            palette="Set2",
-            linewidth=0.8,
-            fliersize=2,
-            ax=ax
-        )
-
-        ax.set_xlabel("Number of peers", fontsize=9)
-        ax.set_ylabel("True storage saved (GB)", fontsize=9)
-        ax.tick_params(axis="x", labelsize=8)
-        ax.tick_params(axis="y", labelsize=8)
-
-        set_safe_ylim(ax, group_metric[metric])
-
-        ax.legend(
-            title="Mechanism",
-            fontsize=8,
-            title_fontsize=8,
-            loc="best"
-        )
-
-        save_single_plot(
-            ax,
-            folder_path,
-            "StorageSaved_vs_NumPeers.png"
-        )
-
-
-# ==========================
-# Driver
-# ==========================
-def plot_traffic_metrics(df: pd.DataFrame):
-
-    config_cols = [
-        "num_peers",
-        "num_shards",
-        "chunks_per_shard",
-        "target_dup",
-        "n",
-        "k",
-        "num_tiers",
-        "min_bandwidth",
-        "max_bandwidth",
-        "size_variation",
-        "min_peer_incoming_bandwidth",
-        "max_peer_incoming_bandwidth",
-        "min_peer_outgoing_bandwidth",
-        "max_peer_outgoing_bandwidth"
-    ]
-
-    grouped = df.groupby(config_cols)
-
-    print(f"Total unique experiment groups: {grouped.ngroups}")
-
-    for _, group in grouped:
-        draw_individual_plots(group, config_cols)
-
-
-# ==========================
-# Main
-# ==========================
-if __name__ == "__main__":
-
-    df = pd.read_csv("shard.csv")
-
-    setup_style()
-
-    plot_traffic_metrics(df)
-    draw_repair_time_vs_duplication(df)
-    draw_repair_time_vs_num_peers(df)
-    draw_storage_saved_vs_duplication(df)
-    draw_storage_saved_vs_num_peers(df)
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,29 @@
+experiments:
+- chunk_kb: 256
+  chunks_per_shard: 4
+  environment: HET4
+  failure_strategy: first
+  file_count: 2
+  fixed_peer: P0
+  k: 1
+  n: 2
+  name: exp1
+  network:
+    download_ratio:
+    - 1
+    - 2
+    pairwise_mbps: 10000
+    upload_mbps:
+    - 80
+    - 800
+  num_peers: 6
+  seed: 10
+  shuffle_allocs: true
+  size_variation: 0
+  strategies:
+  - Balanced
+  - SIM_WithoutLoad
+  - ASC
+  - APOLLO
+  target_dup: 0.3
+  total_mb: 4

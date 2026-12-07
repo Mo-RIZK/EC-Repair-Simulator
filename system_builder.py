@@ -1,9 +1,7 @@
-import os
 import random
 from typing import Dict, List, Set, Tuple
-from collections import defaultdict, Counter
-import pandas as pd
-from matplotlib import pyplot as plt
+from collections import defaultdict
+
 
 from models import Shard, SystemState
 
@@ -12,69 +10,97 @@ class SystemBuilder:
     def __init__(
         self,
         num_peers: int,
-        num_shards: int,
         chunks_per_shard: int,
         target_dup: float,
-        replication_tiers: list,
-        min_bandwidth: float,
-        max_bandwidth: float,
-        min_peer_incoming_bandwidth: float,
-        max_peer_incoming_bandwidth: float,
-        min_peer_outgoing_bandwidth: float,
-        max_peer_outgoing_bandwidth: float,
-        min_chunks_per_shard: int = 10,
+        network: dict,
+        total_mb: int,
+        chunk_kb: int,
+        file_count: int = 40,
+        size_variation: float = 0.0,
         seed: int | None = None,
     ):
         self.num_peers = num_peers
-        self.num_shards = num_shards
         self.chunks_per_shard = chunks_per_shard
         self.target_dup = target_dup
-        self.replication_tiers = replication_tiers
-        self.min_bandwidth = min_bandwidth
-        self.max_bandwidth = max_bandwidth
-        self.min_peer_incoming_bandwidth = min_peer_incoming_bandwidth
-        self.max_peer_incoming_bandwidth = max_peer_incoming_bandwidth
-        self.min_peer_outgoing_bandwidth = min_peer_outgoing_bandwidth
-        self.max_peer_outgoing_bandwidth = max_peer_outgoing_bandwidth
-        self.min_chunks_per_shard = min_chunks_per_shard
+        self.total_chunks = (total_mb * 1024) // chunk_kb
+        self.file_count = file_count
+        self.size_variation = size_variation
+
         self.seed = seed
+
+        self.network = network
+        self.files: Dict[str, List[str]] = {}
+        self.file_shards: Dict[str, List[int]] = {}
+
+        # Preserve the original (pre-EC) workload across repeated builds.
+        self.original_total_chunks = self.total_chunks
 
         if seed is not None:
             random.seed(seed)
 
-    def build(self, n: int | None = None, k: int | None = None) -> SystemState:
-        self._validate()
+    @classmethod
+    def from_config(cls, config):
+        """Construct the file-based builder from a YAML experiment."""
+        network = config["network"]
+        return cls(
+            **{key: config[key] for key in (
+                "num_peers", "chunks_per_shard", "target_dup",
+                "total_mb", "chunk_kb", "file_count", "size_variation", "seed"
+            )},
+            network=network,
+        )
+
+    def _configure_network(self):
+        """Generate endpoint capacities in MiB/s from configuration in Mbit/s."""
+        net = self.network
+        lo, hi = net["upload_mbps"]
+        rlo, rhi = net.get("download_ratio", [1, 2])
+        pairwise = net["pairwise_mbps"]
+        if not (0 < lo <= hi and 0 < rlo <= rhi and pairwise > 0):
+            raise ValueError("Invalid network capacities or download ratio")
+        rng = random.Random(self.seed)
+        factor = 1_000_000 / (8 * 1024**2)
+        explicit = net.get("upload_values_mbps")
+        if explicit is not None:
+            if not explicit or any(v <= 0 for v in explicit):
+                raise ValueError("Upload values must be positive")
+            uploads = [explicit[i % len(explicit)] * factor
+                       for i in range(self.num_peers)]
+        else:
+            uploads = [rng.uniform(lo, hi) * factor
+                       for _ in range(self.num_peers)]
+        self.manual_outgoing_bandwidths = uploads
+        self.manual_incoming_bandwidths = [
+            upload * rng.uniform(rlo, rhi) for upload in uploads
+        ]
+        self.manual_pairwise_bandwidths = [pairwise * factor]
+
+    def build(
+        self,
+        n: int,
+        k: int,
+        fixed_peer: str = "P0",
+        shuffle_allocs: bool = True,
+    ) -> SystemState:
+        self.total_chunks = self.original_total_chunks
+        self._validate(n=n, k=k)
 
         if self.seed is not None:
             random.seed(self.seed)
 
-        if n is not None and k is not None:
-            stripe_size = n + k
-            if stripe_size > self.num_peers:
-                raise ValueError(
-                    f"n+k ({stripe_size}) exceeds number of peers ({self.num_peers})"
-                )
+        universe_1, arranged_universe = self._build_files_and_arranged_universe(n, k)
 
-            peers = self._init_peers_and_shards_zero_capacity()
-            stripes = self._assign_stripes_and_capacities_balanced(
-                peers=peers,
-                n=n,
-                k=k,
-            )
-        else:
-            peers = self._init_peers_and_shards_per_shard_capacity()
-            stripes = {}
+        peers, stripes = self._create_file_based_shards(
+            n=n,
+            k=k,
+            fixed_peer=fixed_peer,
+            shuffle_allocs=shuffle_allocs,
+        )
 
-        shard_list = [s for shards in peers.values() for s in shards]
-        total_slots = sum(shard.capacity for shard in shard_list)
-
+        self._configure_network()
         bandwidth_matrix = self._build_bandwidth_matrix(peers)
         incoming_bandwidths, outgoing_bandwidths = self._build_peer_bandwidth_maps(peers)
-
-        universe_1, arranged_universe = self._build_arranged_universe(total_slots)
-        self._validate_arranged_universe_feasibility(arranged_universe)
-
-        peer_elements = self._place_elements(peers, arranged_universe)
+        peer_elements = self._place_elements_file_order(peers)
         element_to_peers = self._build_element_to_peers(peers)
 
         return SystemState(
@@ -89,506 +115,258 @@ class SystemBuilder:
             stripes=stripes,
         )
 
-    def assign_stripes_random_balanced(
-        self,
-        state: SystemState,
-        n: int,
-        k: int,
-    ) -> Dict[int, List[Tuple[str, int]]]:
-        """
-        Kept for compatibility.
-
-        Important:
-        If you want all shards in the same stripe to have the same capacity,
-        call `build(n=n, k=k)` and do NOT call this method afterward.
-
-        This method only assigns stripe ids and does not retroactively fix
-        capacities or rebuild placement.
-        """
-        stripe_size = n + k
-        stripes: Dict[int, List[Tuple[str, int]]] = {}
-        peer_list = list(state.peers.keys())
-        peer_usage = Counter()
-        peer_cursors = {p: 0 for p in state.peers}
-
-        stripe_id = 0
-        total_shards = sum(len(shards) for shards in state.peers.values())
-
-        while sum(peer_cursors.values()) < total_shards:
-            stripe = []
-
-            min_usage = min(peer_usage[p] for p in peer_list)
-            least_used_peers = [p for p in peer_list if peer_usage[p] == min_usage]
-
-            selected_peers = random.sample(
-                least_used_peers,
-                min(stripe_size, len(least_used_peers))
-            )
-
-            if len(selected_peers) < stripe_size:
-                remaining = stripe_size - len(selected_peers)
-                other_peers = [p for p in peer_list if p not in selected_peers]
-                selected_peers.extend(
-                    random.sample(other_peers, min(remaining, len(other_peers)))
-                )
-
-            for p in selected_peers:
-                if peer_cursors[p] < len(state.peers[p]):
-                    shard = state.peers[p][peer_cursors[p]]
-                    peer_cursors[p] += 1
-                    shard.stripe = stripe_id
-                    stripe.append((p, shard.index))
-                    peer_usage[p] += 1
-
-            stripes[stripe_id] = stripe
-            stripe_id += 1
-
-        state.stripes = stripes
-        return stripes
-
-    def _validate(self) -> None:
-        if self.chunks_per_shard < self.min_chunks_per_shard:
-            raise ValueError(
-                f"chunks_per_shard ({self.chunks_per_shard}) must be >= "
-                f"min_chunks_per_shard ({self.min_chunks_per_shard})"
-            )
-
-        if self.min_peer_incoming_bandwidth <= 0 or self.max_peer_incoming_bandwidth <= 0:
-            raise ValueError("peer incoming bandwidth values must be > 0")
-
-        if self.min_peer_incoming_bandwidth > self.max_peer_incoming_bandwidth:
-            raise ValueError(
-                "min_peer_incoming_bandwidth cannot exceed max_peer_incoming_bandwidth"
-            )
-
-        if self.min_peer_outgoing_bandwidth <= 0 or self.max_peer_outgoing_bandwidth <= 0:
-            raise ValueError("peer outgoing bandwidth values must be > 0")
-
-        if self.min_peer_outgoing_bandwidth > self.max_peer_outgoing_bandwidth:
-            raise ValueError(
-                "min_peer_outgoing_bandwidth cannot exceed max_peer_outgoing_bandwidth"
-            )
-        if self.num_peers <= 0:
-            raise ValueError("num_peers must be > 0")
-
-        if self.num_shards <= 0:
-            raise ValueError("num_shards must be > 0")
-
-        if self.min_chunks_per_shard <= 0:
-            raise ValueError("min_chunks_per_shard must be > 0")
-
-        if self.min_chunks_per_shard > self.chunks_per_shard:
-            raise ValueError("min_chunks_per_shard cannot exceed chunks_per_shard")
-
-        if self.min_bandwidth <= 0 or self.max_bandwidth <= 0:
-            raise ValueError("bandwidth values must be > 0")
-
-        if self.min_bandwidth > self.max_bandwidth:
-            raise ValueError("min_bandwidth cannot exceed max_bandwidth")
-
-    def _init_peers_and_shards_per_shard_capacity(self) -> Dict[str, List[Shard]]:
-        peers: Dict[str, List[Shard]] = {f"P{p}": [] for p in range(self.num_peers)}
-        shard_idx = 0
-        shards_per_peer = self.num_shards // self.num_peers
-        extra = self.num_shards % self.num_peers
-
-        for i, peer in enumerate(sorted(peers.keys())):
-            count = shards_per_peer + (1 if i < extra else 0)
-            for _ in range(count):
-                shard_capacity = random.randint(
-                    self.min_chunks_per_shard,
-                    self.chunks_per_shard
-                )
-                peers[peer].append(
-                    Shard(peer=peer, index=shard_idx, capacity=shard_capacity)
-                )
-                shard_idx += 1
-
-        return peers
-
-    def _init_peers_and_shards_zero_capacity(self) -> Dict[str, List[Shard]]:
-        """
-        Initialize shards with zero capacity first.
-        Capacities will be assigned stripe-by-stripe later.
-        """
-        peers: Dict[str, List[Shard]] = {f"P{p}": [] for p in range(self.num_peers)}
-        shard_idx = 0
-        shards_per_peer = self.num_shards // self.num_peers
-        extra = self.num_shards % self.num_peers
-
-        for i, peer in enumerate(sorted(peers.keys())):
-            count = shards_per_peer + (1 if i < extra else 0)
-            for _ in range(count):
-                peers[peer].append(
-                    Shard(peer=peer, index=shard_idx, capacity=0)
-                )
-                shard_idx += 1
-
-        return peers
-
-    def _assign_stripes_and_capacities_balanced(
-        self,
-        peers: Dict[str, List[Shard]],
-        n: int,
-        k: int,
-    ) -> Dict[int, List[Tuple[str, int]]]:
-        """
-        Assign stripes first, then sample ONE capacity per stripe and apply it to
-        every shard in that stripe.
-
-        This guarantees that all shards belonging to the same stripe have the
-        same capacity.
-
-        If the last stripe is partial, all shards in that partial stripe also
-        receive one shared capacity.
-        """
-        stripe_size = n + k
-        stripes: Dict[int, List[Tuple[str, int]]] = {}
-
-        peer_list = list(peers.keys())
-        peer_usage = Counter()
-        peer_cursors = {p: 0 for p in peers}
-
-        stripe_id = 0
-        total_shards = sum(len(shards) for shards in peers.values())
-
-        while sum(peer_cursors.values()) < total_shards:
-            stripe: List[Tuple[str, int]] = []
-
-            min_usage = min(peer_usage[p] for p in peer_list)
-            least_used_peers = [p for p in peer_list if peer_usage[p] == min_usage]
-
-            selected_peers = random.sample(
-                least_used_peers,
-                min(stripe_size, len(least_used_peers))
-            )
-
-            if len(selected_peers) < stripe_size:
-                remaining = stripe_size - len(selected_peers)
-                other_peers = [p for p in peer_list if p not in selected_peers]
-                if other_peers:
-                    selected_peers.extend(
-                        random.sample(other_peers, min(remaining, len(other_peers)))
-                    )
-
-            actual_selected_shards: List[Shard] = []
-
-            for p in selected_peers:
-                if peer_cursors[p] < len(peers[p]):
-                    shard = peers[p][peer_cursors[p]]
-                    peer_cursors[p] += 1
-                    actual_selected_shards.append(shard)
-
-            if not actual_selected_shards:
-                break
-
-            stripe_capacity = random.randint(
-                self.min_chunks_per_shard,
-                self.chunks_per_shard
-            )
-
-            for shard in actual_selected_shards:
-                shard.stripe = stripe_id
-                shard.capacity = stripe_capacity
-                stripe.append((shard.peer, shard.index))
-                peer_usage[shard.peer] += 1
-
-            stripes[stripe_id] = stripe
-            stripe_id += 1
-
-        return stripes
-
-    def _build_bandwidth_matrix(self, peers: Dict[str, List[Shard]]) -> Dict[Tuple[str, str], float]:
-        bandwidth_matrix: Dict[Tuple[str, str], float] = {}
-        peer_names = sorted(peers.keys())
-
-        for i in range(len(peer_names)):
-            for j in range(i, len(peer_names)):
-                p1 = peer_names[i]
-                p2 = peer_names[j]
-
-                if p1 == p2:
-                    bw = float("inf")
-                else:
-                    bw = random.uniform(self.min_bandwidth, self.max_bandwidth)
-
-                bandwidth_matrix[(p1, p2)] = bw
-                bandwidth_matrix[(p2, p1)] = bw
-
-        return bandwidth_matrix
-
-    def _build_peer_bandwidth_maps(
-            self,
-            peers: Dict[str, List[Shard]],
-    ) -> tuple[Dict[str, float], Dict[str, float]]:
-
-        peer_names = sorted(peers.keys())
-
-        incoming_bandwidths = {
-            peer: random.uniform(
-                self.min_peer_incoming_bandwidth,
-                self.max_peer_incoming_bandwidth
-            )
-            for peer in peer_names
-        }
-
-        outgoing_bandwidths = {
-            peer: random.uniform(
-                self.min_peer_outgoing_bandwidth,
-                self.max_peer_outgoing_bandwidth
-            )
-            for peer in peer_names
-        }
-
-        return incoming_bandwidths, outgoing_bandwidths
-    def _build_arranged_universe(self, total_slots: int) -> tuple[List[str], List[str]]:
-        num_unique = int(total_slots * (1 - self.target_dup))
-        universe_1 = [f"u{i}" for i in range(num_unique)]
-
-        universe_new = universe_1.copy()
-        empty_slots = total_slots - len(universe_new)
-        universe_offset = 0
-
-        for perc, rep in self.replication_tiers:
-            tier_slots = int(empty_slots * perc)
-            if tier_slots <= 0:
-                continue
-
-            num_elements_to_replicate = max(1, tier_slots // rep)
-
-            start = universe_offset
-            end = min(start + num_elements_to_replicate, len(universe_1))
-            tier_elements = universe_1[start:end]
-            universe_offset = end
-
-            replicated: List[str] = []
-            for el in tier_elements:
-                replicated.extend([el] * rep)
-
-            if len(replicated) < tier_slots and replicated:
-                replicated.extend(replicated[:tier_slots - len(replicated)])
-            elif len(replicated) > tier_slots:
-                replicated = replicated[:tier_slots]
-
-            universe_new.extend(replicated)
-
-        if len(universe_new) < total_slots:
-            remaining = total_slots - len(universe_new)
-            if not universe_1:
-                raise ValueError("No base elements available to fill remaining slots.")
-            for i in range(remaining):
-                universe_new.append(universe_1[i % len(universe_1)])
-
-        if len(universe_new) > total_slots:
-            universe_new = universe_new[:total_slots]
-
-        counts = Counter(universe_new)
-        freq_groups = defaultdict(list)
-
-        for el in universe_new:
-            freq_groups[counts[el]].append(el)
-
-        for freq in freq_groups:
-            freq_groups[freq] = sorted(freq_groups[freq])
-
-        group_keys = sorted(freq_groups.keys(), reverse=True)
-        remaining_groups: List[List[str]] = [freq_groups[freq][:] for freq in group_keys]
-
+    def _build_files_and_arranged_universe(self, n: int, k: int) -> tuple[List[str], List[str]]:
+        # Split the original workload into files before adding EC overhead.
+        original_file_sizes = self._generate_file_sizes(self.original_total_chunks)
+        self.original_file_sizes = dict(
+            (f"file_{i}", size) for i, size in enumerate(original_file_sizes)
+        )
+        # Each stripe has n data and k parity shards of equal capacity.
+        # Round the final stripe of each file up to a whole chunk per shard.
+        file_sizes = [((size + n - 1) // n) * (n + k)
+                      for size in original_file_sizes]
+        self.total_chunks = sum(file_sizes)
+        unique_chunks_count = int(self.total_chunks * (1 - self.target_dup))
+
+        if unique_chunks_count < 1:
+            raise ValueError("target_dup too high: no unique chunks would be created")
+
+        universe_1 = [f"u{i}" for i in range(unique_chunks_count)]
+
+        self.files = {}
         arranged_universe: List[str] = []
-        while remaining_groups:
-            current_group = remaining_groups.pop(0)
-            arranged_universe.extend(current_group)
-            # keep deterministic group order afterward; no shuffle
+
+        unique_pool = universe_1.copy()
+        random.shuffle(unique_pool)
+        unique_idx = 0
+
+        for file_idx, file_size in enumerate(file_sizes):
+            file_name = f"file_{file_idx}"
+            chunks: List[str] = []
+
+            for _ in range(file_size):
+                if unique_idx < len(unique_pool):
+                    el = unique_pool[unique_idx]
+                    unique_idx += 1
+                else:
+                    el = random.choice(universe_1)
+
+                chunks.append(el)
+
+            self.files[file_name] = chunks
+            arranged_universe.extend(chunks)
 
         return universe_1, arranged_universe
 
-    def _validate_arranged_universe_feasibility(self, arranged_universe: List[str]) -> None:
-        """
-        Under peer uniqueness, one peer can host at most one copy of a given element.
-        Therefore every element multiplicity must be <= num_peers.
-        """
-        counts = Counter(arranged_universe)
-        too_many = [(el, cnt) for el, cnt in counts.items() if cnt > self.num_peers]
+    def _generate_file_sizes(self, total_chunks: int) -> List[int]:
+        if self.file_count <= 0:
+            raise ValueError("file_count must be > 0")
 
-        if too_many:
-            raise ValueError(
-                "Infeasible arranged universe: some elements require more copies than "
-                f"available peers. Examples: {too_many[:10]}"
-            )
+        if total_chunks < self.file_count:
+            raise ValueError("total_chunks must be >= file_count")
 
-    def _place_elements(self, peers: Dict[str, List[Shard]], arranged_universe: List[str]) -> Dict[str, Set[str]]:
-        """
-        Place all elements fully while enforcing peer uniqueness.
+        file_sizes: List[int] = []
 
-        Strategy
-        --------
-        1. Count multiplicity of each element.
-        2. Place higher-multiplicity elements first.
-        3. Choose distinct peers with the largest remaining capacity.
-        4. On each chosen peer, place into the shard with the most free space.
+        if self.size_variation == 0:
+            base = total_chunks // self.file_count
+            extra = total_chunks % self.file_count
 
-        This either succeeds fully or raises an error.
-        """
-        peer_elements: Dict[str, Set[str]] = {p: set() for p in peers}
+            for i in range(self.file_count):
+                size = base + (1 if i < extra else 0)
+                file_sizes.append(size)
 
-        shard_remaining: Dict[int, int] = {}
-        for shard_list in peers.values():
-            for shard in shard_list:
-                shard_remaining[shard.index] = shard.capacity
+            return file_sizes
 
-        counts = Counter(arranged_universe)
+        remaining_chunks = total_chunks
 
-        infeasible = [(el, cnt) for el, cnt in counts.items() if cnt > self.num_peers]
-        if infeasible:
-            raise ValueError(
-                "Infeasible placement: some elements require more copies than available peers. "
-                f"Examples: {infeasible[:10]}"
-            )
+        for file_idx in range(self.file_count):
+            files_left = self.file_count - file_idx
 
-        elements_by_difficulty = sorted(
-            counts.items(),
-            key=lambda x: (-x[1], x[0])
-        )
+            if files_left == 1:
+                size = remaining_chunks
+            else:
+                avg = remaining_chunks / files_left
+                min_size = int(avg * (1 - self.size_variation))
+                max_size = int(avg * (1 + self.size_variation))
 
-        for el, copies_needed in elements_by_difficulty:
-            candidate_peers: List[Tuple[str, int]] = []
+                min_size = max(1, min_size)
+                max_allowed = remaining_chunks - (files_left - 1)
+                max_size = min(max_size, max_allowed)
 
-            for peer, shard_list in peers.items():
-                if el in peer_elements[peer]:
-                    continue
-
-                peer_free_capacity = sum(
-                    shard_remaining[shard.index] for shard in shard_list
-                )
-                if peer_free_capacity > 0:
-                    candidate_peers.append((peer, peer_free_capacity))
-
-            if len(candidate_peers) < copies_needed:
-                raise ValueError(
-                    f"Placement failed for element {el}: need {copies_needed} distinct peers, "
-                    f"but only {len(candidate_peers)} feasible peers remain."
-                )
-
-            candidate_peers.sort(key=lambda x: (-x[1], x[0]))
-            selected_peers = [peer for peer, _ in candidate_peers[:copies_needed]]
-
-            for peer in selected_peers:
-                candidate_shards = [
-                    shard for shard in peers[peer]
-                    if shard_remaining[shard.index] > 0
-                ]
-
-                if not candidate_shards:
+                if max_size < min_size:
                     raise ValueError(
-                        f"Placement failed unexpectedly: peer {peer} selected for {el} "
-                        "but has no shard with remaining capacity."
+                        "Cannot satisfy size variation with remaining chunks."
                     )
 
-                candidate_shards.sort(
-                    key=lambda s: (-shard_remaining[s.index], s.index)
-                )
-                chosen_shard = candidate_shards[0]
+                size = random.randint(min_size, max_size)
 
-                chosen_shard.elements.add(el)
-                peer_elements[peer].add(el)
-                shard_remaining[chosen_shard.index] -= 1
+            file_sizes.append(size)
+            remaining_chunks -= size
 
-        total_capacity = sum(shard.capacity for shard_list in peers.values() for shard in shard_list)
-        total_placed = sum(len(shard.elements) for shard_list in peers.values() for shard in shard_list)
+        return file_sizes
 
-        if total_placed != total_capacity:
+    def _create_file_based_shards(
+        self,
+        n: int,
+        k: int,
+        fixed_peer: str = "P0",
+        shuffle_allocs: bool = True,
+    ) -> tuple[Dict[str, List[Shard]], Dict[int, List[Tuple[str, int]]]]:
+
+        stripe_size = n + k
+
+        if stripe_size > self.num_peers:
             raise ValueError(
-                f"Placement integrity error: placed {total_placed} elements, "
-                f"expected {total_capacity}."
+                f"n+k ({stripe_size}) exceeds number of peers ({self.num_peers})"
             )
+
+        peers: Dict[str, List[Shard]] = {f"P{i}": [] for i in range(self.num_peers)}
+        peer_names = sorted(peers.keys(), key=lambda x: int(x[1:]))
+
+        if fixed_peer not in peers:
+            raise ValueError(f"fixed_peer {fixed_peer} does not exist")
+
+        rotating_peers = [p for p in peer_names if p != fixed_peer]
+
+        if not rotating_peers:
+            raise ValueError("Need at least 2 peers for fixed + rotating allocation")
+
+        stripes: Dict[int, List[Tuple[str, int]]] = {}
+
+        shard_idx = 0
+        stripe_id = 0
+        window_start = 0
+
+        self.file_shards = {}
+
+        for file_name, chunks in self.files.items():
+            remaining = len(chunks)
+            self.file_shards[file_name] = []
+
+            while remaining > 0:
+                selected = [fixed_peer]
+
+                for i in range(stripe_size - 1):
+                    idx = (window_start + i) % len(rotating_peers)
+                    selected.append(rotating_peers[idx])
+
+                window_start = (window_start + stripe_size - 1) % len(rotating_peers)
+
+                if shuffle_allocs:
+                    rng = random.Random((self.seed or 0) + stripe_id + 20)
+                    rng.shuffle(selected)
+
+                # Keep the fixed failure peer in a data-shard slot, never a
+                # parity slot. The rotating peers still receive all other slots.
+                fixed_index = selected.index(fixed_peer)
+                if fixed_index >= n:
+                    selected[fixed_index], selected[0] = selected[0], selected[fixed_index]
+
+                full_wave_capacity = self.chunks_per_shard * stripe_size
+
+                if remaining >= full_wave_capacity:
+                    equal_shard_size = self.chunks_per_shard
+                else:
+                    equal_shard_size = (remaining + stripe_size - 1) // stripe_size
+
+                shard_sizes = [equal_shard_size] * stripe_size
+                stripes[stripe_id] = []
+
+                for peer, shard_size in zip(selected, shard_sizes):
+                    shard = Shard(
+                        peer=peer,
+                        index=shard_idx,
+                        capacity=shard_size,
+                        stripe=stripe_id,
+                    )
+
+                    peers[peer].append(shard)
+                    stripes[stripe_id].append((peer, shard_idx))
+                    self.file_shards[file_name].append(shard_idx)
+
+                    shard_idx += 1
+
+                remaining -= min(remaining, sum(shard_sizes))
+                stripe_id += 1
+
+        return peers, stripes
+
+    def _place_elements_file_order(
+        self,
+        peers: Dict[str, List[Shard]],
+    ) -> Dict[str, Set[str]]:
+        peer_elements: Dict[str, Set[str]] = {p: set() for p in peers}
+        shard_by_index: Dict[int, Shard] = {}
+
+        for shard_list in peers.values():
+            for shard in shard_list:
+                shard_by_index[shard.index] = shard
+
+        for file_name, chunks in self.files.items():
+            chunk_idx = 0
+
+            for shard_idx in self.file_shards[file_name]:
+                shard = shard_by_index[shard_idx]
+
+                for position in range(shard.capacity):
+                    if chunk_idx < len(chunks):
+                        el = chunks[chunk_idx]
+                        chunk_idx += 1
+                    else:
+                        el = f"__PAD_{file_name}_shard_{shard.index}_pos_{position}__"
+
+                    shard.elements.add(el)
+                    peer_elements[shard.peer].add(el)
+
+            if chunk_idx != len(chunks):
+                raise ValueError(
+                    f"File placement error for {file_name}: placed {chunk_idx}, "
+                    f"expected {len(chunks)}."
+                )
 
         return peer_elements
 
-    def _build_element_to_peers(self, peers: Dict[str, List[Shard]]) -> Dict[str, Set[str]]:
+    def _validate(self, n: int, k: int) -> None:
+        if self.num_peers <= 0:
+            raise ValueError("num_peers must be > 0")
+        if self.chunks_per_shard <= 0:
+            raise ValueError("chunks_per_shard must be > 0")
+        if self.total_chunks <= 0:
+            raise ValueError("total_chunks must be > 0")
+        if self.file_count <= 0:
+            raise ValueError("file_count must be > 0")
+        if not (0 <= self.target_dup < 1):
+            raise ValueError("target_dup must be >= 0 and < 1")
+        if self.size_variation < 0:
+            raise ValueError("size_variation must be >= 0")
+        if n <= 0:
+            raise ValueError("n must be > 0")
+        if k < 0:
+            raise ValueError("k must be >= 0")
+        if n + k > self.num_peers:
+            raise ValueError(
+                f"n+k ({n+k}) exceeds number of peers ({self.num_peers})"
+            )
+    def _build_bandwidth_matrix(self, peers):
+        """Construct symmetric pairwise link capacities in MiB/s."""
+        capacity = self.manual_pairwise_bandwidths[0]
+        return {(src, dst): float("inf") if src == dst else capacity
+                for src in peers for dst in peers}
+
+    def _build_peer_bandwidth_maps(self, peers):
+        names = sorted(peers, key=lambda peer: int(peer[1:]))
+        return (dict(zip(names, self.manual_incoming_bandwidths)),
+                dict(zip(names, self.manual_outgoing_bandwidths)))
+
+    def _build_element_to_peers(
+        self,
+        peers: Dict[str, List[Shard]],
+    ) -> Dict[str, Set[str]]:
         element_to_peers: Dict[str, Set[str]] = defaultdict(set)
+
         for peer, shard_list in peers.items():
             for shard in shard_list:
                 for el in shard.elements:
                     element_to_peers[el].add(peer)
+
         return element_to_peers
-
-
-def plot_max_shard_similarity_cdf(
-    state: SystemState,
-    output_dir: str = "results",
-    output_pdf: str = "cdf_max_similarity_per_shard.pdf",
-    output_csv: str = "max_similarity_per_shard.csv",
-):
-    os.makedirs(output_dir, exist_ok=True)
-
-    shards = []
-    for peer, shard_list in state.peers.items():
-        for shard in shard_list:
-            shards.append(shard)
-
-    results = []
-
-    for shard_a in shards:
-        A = shard_a.elements
-
-        max_similarity = 0.0
-        most_similar_shard = None
-        common_with_best = 0
-
-        for shard_b in shards:
-            if shard_a.index == shard_b.index:
-                continue
-
-            B = shard_b.elements
-
-            if len(A) == 0:
-                similarity = 0.0
-                common = 0
-            else:
-                common = len(A & B)
-                similarity = (common / len(A)) * 100
-
-            if similarity > max_similarity:
-                max_similarity = similarity
-                most_similar_shard = shard_b
-                common_with_best = common
-
-        results.append({
-            "shard": shard_a.index,
-            "peer": shard_a.peer,
-            "stripe": shard_a.stripe,
-            "num_chunks": len(A),
-            "most_similar_shard": most_similar_shard.index if most_similar_shard else None,
-            "most_similar_peer": most_similar_shard.peer if most_similar_shard else None,
-            "most_similar_stripe": most_similar_shard.stripe if most_similar_shard else None,
-            "common_chunks": common_with_best,
-            "max_similarity_percent": max_similarity,
-        })
-
-    df = pd.DataFrame(results)
-    df = df.sort_values("max_similarity_percent", ascending=False)
-
-    csv_path = os.path.join(output_dir, output_csv)
-    pdf_path = os.path.join(output_dir, output_pdf)
-
-    df.to_csv(csv_path, index=False)
-
-    values = sorted(df["max_similarity_percent"].tolist())
-    cdf = [(i + 1) / len(values) for i in range(len(values))]
-
-    plt.figure(figsize=(8, 6))
-    plt.plot(values, cdf, marker=".")
-    plt.xlabel("Maximum similarity with any other shard (%)", fontsize=18)
-    plt.ylabel("CDF", fontsize=18)
-    #plt.title("CDF of Maximum Per-Shard Similarity", fontsize=18)
-    plt.xticks(fontsize=18)
-    plt.yticks(fontsize=18)
-    plt.grid(True)
-    plt.tight_layout()
-    plt.savefig(pdf_path, bbox_inches="tight")
-    plt.close()
-
-    print(f"Saved similarity CSV: {csv_path}")
-    print(f"Saved similarity CDF: {pdf_path}")
-
-    return df
